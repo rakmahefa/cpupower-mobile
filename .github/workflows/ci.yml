@@ -26,7 +26,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/workspace" \
             -w /workspace \
             lfdevs/archlinuxarm:base-devel \
-            bash -euc '
+            bash -euxo pipefail -c '
               pacman -Syu --noconfirm --needed \
                 cargo rust rustfmt pkgconf cpupower polkit wayland libxkbcommon mesa libglvnd \
                 libx11 libxcursor libxi libxrandr libxinerama libxfixes
@@ -36,11 +36,20 @@ jobs:
               fi
               cargo test --locked
               useradd --create-home --shell /bin/bash builder
-              chown -R builder:builder /workspace
+              # Let the unprivileged makepkg user write only build outputs and package files.
+              # Keep .git owned by the runner so actions/checkout can clean up safely.
+              chown -R builder:builder /workspace/target /workspace/packaging/arch
               su builder -s /bin/bash -c "cd /workspace/packaging/arch && makepkg --nodeps --noconfirm --cleanbuild"
-              pkgfile=$(find /workspace/packaging/arch -maxdepth 1 -name "cpupower-mobile-*.pkg.tar.zst" -print -quit)
-              test -n "$pkgfile"
-              pacman -Qip "$pkgfile" | grep -Eq "Architecture[[:space:]]*:[[:space:]]*aarch64"
+              echo "Package directory after makepkg:"
+              find /workspace/packaging/arch -maxdepth 1 -type f -printf "%f (%s bytes)\\n"
+              pkgfile=$(find /workspace/packaging/arch -maxdepth 1 -type f -name "cpupower-mobile-*.pkg.tar.zst" -print -quit)
+              if [[ -z "$pkgfile" ]]; then
+                echo "::error::makepkg completed but no cpupower-mobile package was found."
+                exit 1
+              fi
+              echo "Validating package: $pkgfile"
+              pacman -Qip "$pkgfile"
+              tar -xOf "$pkgfile" .PKGINFO | grep -Fx "arch = aarch64"
               pacman -U --noconfirm "$pkgfile"
               pacman -Q cpupower-mobile
               pacman -R --noconfirm cpupower-mobile
