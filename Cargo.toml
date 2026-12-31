@@ -5,7 +5,8 @@ edition = "2021"
 description = "Interface mobile Rust + egui pilotant cpupower sur Arch Linux ARM (Plasma Mobile / OnePlus 8)"
 
 [dependencies]
-eframe = { version = "0.29", default-features = false, features = [
+# eframe 0.31 re-enabled Linux IME input, required by Wayland virtual keyboards.
+eframe = { version = "0.31.1", default-features = false, features = [
     "glow",
     "wayland",
     "x11",
