@@ -1,0 +1,23 @@
+[package]
+name = "cpupower-mobile"
+version = "0.1.0"
+edition = "2021"
+description = "Interface mobile Rust + egui pilotant cpupower sur Arch Linux ARM (Plasma Mobile / OnePlus 8)"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = [
+    "glow",
+    "wayland",
+    "x11",
+    "default_fonts",
+] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+directories = "5"
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

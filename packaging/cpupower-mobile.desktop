@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=CPU Power
+GenericName=Gestionnaire cpupower
+Comment=Réglage mobile des fréquences, governors et états idle via cpupower
+Exec=cpupower-mobile
+Icon=preferences-system-power-management
+Terminal=false
+Type=Application
+Categories=System;Settings;HardwareSettings;
+Keywords=cpu;cpupower;frequency;governor;idle;oneplus;
+X-KDE-FormFactor=phone
+StartupNotify=true

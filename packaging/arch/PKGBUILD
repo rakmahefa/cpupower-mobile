@@ -1,0 +1,55 @@
+# Maintainer: rakmahefa
+pkgname=cpupower-mobile
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Interface mobile Rust + egui pour cpupower sur Arch Linux ARM'
+arch=('aarch64')
+url='https://github.com/rakmahefa/cpupower-mobile'
+depends=(
+  'cpupower'
+  'polkit'
+  'wayland'
+  'libxkbcommon'
+  'mesa'
+  'libglvnd'
+  'libx11'
+  'libxcursor'
+  'libxi'
+  'libxrandr'
+  'libxinerama'
+  'libxfixes'
+)
+makedepends=('cargo' 'rust')
+install='cpupower-mobile.install'
+_project_dir="$startdir/../.."
+options=('!debug')
+source=()
+sha256sums=()
+
+prepare() {
+  cd "$_project_dir"
+  # The project is built from the checked-out source tree. Keep an existing lockfile
+  # untouched; generate one on first build for local makepkg users.
+  if [[ ! -f Cargo.lock ]]; then
+    cargo generate-lockfile
+  fi
+}
+
+build() {
+  cd "$_project_dir"
+  cargo build --release --locked
+}
+
+check() {
+  cd "$_project_dir"
+  cargo test --locked
+}
+
+package() {
+  cd "$_project_dir"
+  install -Dm0755 target/release/cpupower-mobile "$pkgdir/usr/bin/cpupower-mobile"
+  install -Dm0644 packaging/cpupower-mobile.desktop \
+    "$pkgdir/usr/share/applications/cpupower-mobile.desktop"
+  install -Dm0644 packaging/org.local.cpupower-mobile.policy \
+    "$pkgdir/usr/share/polkit-1/actions/org.local.cpupower-mobile.policy"
+}

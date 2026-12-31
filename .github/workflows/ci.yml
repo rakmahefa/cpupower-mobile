@@ -1,0 +1,57 @@
+name: Linux AArch64 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-aarch64:
+    name: Build, test and Arch Linux ARM package
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and test on native Arch Linux ARM (AArch64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/arm64 \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            lfdevs/archlinuxarm:base-devel \
+            bash -euc '
+              pacman -Syu --noconfirm --needed \
+                cargo rust rustfmt pkgconf cpupower polkit wayland libxkbcommon mesa libglvnd \
+                libx11 libxcursor libxi libxrandr libxinerama libxfixes
+              if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
+              cargo fmt --all -- --check
+              cargo test --locked
+              useradd --create-home --shell /bin/bash builder
+              chown -R builder:builder /workspace
+              su builder -s /bin/bash -c "cd /workspace/packaging/arch && makepkg --nodeps --noconfirm --cleanbuild"
+              pkgfile=$(find /workspace/packaging/arch -maxdepth 1 -name "cpupower-mobile-*.pkg.tar.zst" -print -quit)
+              test -n "$pkgfile"
+              pacman -Qip "$pkgfile" | grep -Eq "Architecture[[:space:]]*:[[:space:]]*aarch64"
+              pacman -U --noconfirm "$pkgfile"
+              pacman -Q cpupower-mobile
+              pacman -R --noconfirm cpupower-mobile
+            '
+
+      - name: Upload AArch64 Arch package and binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpupower-mobile-archlinuxarm-aarch64
+          path: |
+            packaging/arch/*.pkg.tar.zst
+            target/release/cpupower-mobile
+            Cargo.lock
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

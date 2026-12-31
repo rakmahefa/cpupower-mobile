@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>cpupower-mobile</vendor>
+  <action id="org.local.cpupower-mobile.exec">
+    <description>Modifier les fréquences, governors ou états de veille CPU avec cpupower</description>
+    <message>Authentification requise pour modifier les réglages CPU via cpupower.</message>
+    <icon_name>preferences-system-power-management</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cpupower</annotate>
+  </action>
+</policyconfig>

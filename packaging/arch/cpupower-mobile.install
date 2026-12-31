@@ -1,0 +1,25 @@
+post_install() {
+  cat <<'MSG'
+cpupower-mobile installé.
+
+L'application demande l'authentification administrateur via Polkit pour les
+modifications CPU. Aucun droit permanent sans mot de passe n'est ajouté.
+Le service cpupower.service n'est ni activé ni modifié automatiquement.
+MSG
+}
+
+pre_remove() {
+  cat <<'MSG'
+Désinstallation de cpupower-mobile : les fréquences et états idle actuellement
+appliqués ne sont pas réinitialisés automatiquement. Le paquet ne désactive
+pas cpupower.service et ne supprime pas sa configuration système.
+MSG
+}
+
+post_remove() {
+  cat <<'MSG'
+cpupower-mobile supprimé.
+La configuration système /etc/default/cpupower-service.conf et les profils
+personnels ~/.config/cpupower-mobile/ sont conservés volontairement.
+MSG
+}
