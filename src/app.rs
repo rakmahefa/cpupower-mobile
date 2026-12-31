@@ -334,7 +334,9 @@ impl CpupowerApp {
                 });
         }
 
-        if let Some(err) = &self.backend_error {
+        // Clone the error before creating the UI closure: the closure can mutate
+        // `self` when the user switches to the mock backend.
+        if let Some(err) = self.backend_error.clone() {
             egui::Frame::none()
                 .fill(Color32::from_rgb(40, 18, 20))
                 .stroke(Stroke::new(1.0, ACCENT_RED))
