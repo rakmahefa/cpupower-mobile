@@ -52,7 +52,7 @@ Le workflow `.github/workflows/ci.yml` utilise un runner GitHub-hosted **Linux A
 
 Les fichiers sont publiés comme artefact GitHub Actions pour chaque push sur `main`, pull request vers `main` et exécution manuelle. Les artefacts sont conservés 30 jours.
 
-Pour créer le dépôt public `rakmahefa/cpupower-mobile` et pousser cette arborescence depuis une machine connectée à ton compte GitHub, installe `github-cli` et `git` (`sudo pacman -S --needed github-cli git`), exécute `gh auth login --web`, puis lance `scripts/publish-to-github.sh` depuis la racine du projet.
+Le dépôt public est disponible à l'adresse https://github.com/rakmahefa/cpupower-mobile.
 
 ## Architecture du projet
 
