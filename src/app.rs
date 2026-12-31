@@ -7,7 +7,7 @@ use crate::profiles::{
     build_cpupower_service_conf, builtin_profiles, load_config, resolve_profile_for_cluster,
     save_config, StoredConfig,
 };
-use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -91,9 +91,9 @@ impl CpupowerApp {
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 36, 48);
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 51, 68);
         visuals.widgets.active.bg_fill = ACCENT_BLUE;
-        visuals.widgets.inactive.rounding = Rounding::same(10.0);
-        visuals.widgets.hovered.rounding = Rounding::same(10.0);
-        visuals.widgets.active.rounding = Rounding::same(10.0);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+        visuals.widgets.active.corner_radius = CornerRadius::same(10);
         ctx.set_visuals(visuals);
 
         let mut style = (*ctx.style()).clone();
@@ -284,11 +284,11 @@ impl CpupowerApp {
     }
 
     fn card_frame() -> egui::Frame {
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(CARD_BG)
             .stroke(Stroke::new(1.0, CARD_STROKE))
-            .rounding(Rounding::same(14.0))
-            .inner_margin(Margin::same(14.0))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(14))
     }
 
     fn governor_color(gov: &str) -> Color32 {
@@ -322,11 +322,11 @@ impl CpupowerApp {
 
         if let Some((ok, msg)) = &self.banner {
             let color = if *ok { ACCENT_GREEN } else { ACCENT_RED };
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(Color32::from_rgb(20, 24, 34))
                 .stroke(Stroke::new(1.0, color))
-                .rounding(Rounding::same(10.0))
-                .inner_margin(Margin::symmetric(10.0, 8.0))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(msg).size(13.0).color(color));
@@ -337,11 +337,11 @@ impl CpupowerApp {
         // Clone the error before creating the UI closure: the closure can mutate
         // `self` when the user switches to the mock backend.
         if let Some(err) = self.backend_error.clone() {
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(Color32::from_rgb(40, 18, 20))
                 .stroke(Stroke::new(1.0, ACCENT_RED))
-                .rounding(Rounding::same(10.0))
-                .inner_margin(Margin::symmetric(10.0, 8.0))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.label(RichText::new(format!("Erreur backend : {err}")).size(13.0).color(ACCENT_RED));
                     if ui.button("Activer le mode simulation (test)").clicked() {
@@ -1157,24 +1157,24 @@ impl eframe::App for CpupowerApp {
         }
 
         egui::TopBottomPanel::top("header_panel")
-            .frame(egui::Frame::none().fill(BG_OLED).inner_margin(Margin::same(12.0)))
+            .frame(egui::Frame::NONE.fill(BG_OLED).inner_margin(Margin::same(12)))
             .show(ctx, |ui| {
                 self.render_header(ui);
             });
 
         egui::TopBottomPanel::bottom("nav_panel")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(Color32::from_rgb(12, 14, 19))
                     .stroke(Stroke::new(1.0, CARD_STROKE))
-                    .inner_margin(Margin::same(8.0)),
+                    .inner_margin(Margin::same(8)),
             )
             .show(ctx, |ui| {
                 self.render_bottom_nav(ui);
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_OLED).inner_margin(Margin::symmetric(12.0, 6.0)))
+            .frame(egui::Frame::NONE.fill(BG_OLED).inner_margin(Margin::symmetric(12, 6)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
