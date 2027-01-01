@@ -2,6 +2,7 @@ mod app;
 mod backend;
 mod model;
 mod profiles;
+mod worker;
 
 use app::CpupowerApp;
 use eframe::egui;

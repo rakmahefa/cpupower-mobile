@@ -1,14 +1,15 @@
-use crate::backend::{CpuBackend, CpuLoadReader, CpucmdBackend, MockBackend};
+use crate::backend::CpuLoadReader;
 use crate::model::{
-    AppSettings, ClusterDraft, ClusterInfo, ClusterProfile, IdleMonitorSample, IdleState, LogEntry,
-    Profile, SystemStats, Tab,
+    AppSettings, AppliedPolicy, ClusterDraft, ClusterInfo, ClusterProfile, IdleMonitorSample,
+    IdleState, LogEntry, Profile, SystemStats, Tab,
 };
 use crate::profiles::{
     build_cpupower_service_conf, builtin_profiles, load_config, resolve_profile_for_cluster,
     save_config, StoredConfig,
 };
+use crate::worker::{BackendWorker, Request, Response};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Palette sombre OLED pensée pour l'AMOLED du OnePlus 8
@@ -20,6 +21,23 @@ const ACCENT_GREEN: Color32 = Color32::from_rgb(52, 211, 153);
 const ACCENT_ORANGE: Color32 = Color32::from_rgb(251, 146, 60);
 const ACCENT_RED: Color32 = Color32::from_rgb(248, 113, 113);
 const TEXT_MUTED: Color32 = Color32::from_rgb(156, 163, 175);
+
+const BANNER_LIFETIME: Duration = Duration::from_secs(8);
+const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
+
+struct Banner {
+    ok: bool,
+    message: String,
+    shown_at: Instant,
+}
+
+/// Action demandée depuis l'onglet Idle.
+enum IdleAction {
+    AskConfirm(usize),
+    Cancel,
+    Disable(usize),
+    Enable(usize),
+}
 
 pub struct CpupowerApp {
     tab: Tab,
@@ -35,29 +53,51 @@ pub struct CpupowerApp {
     idle_monitor_active: bool,
     idle_monitor_samples: Vec<IdleMonitorSample>,
     last_monitor_sample: Instant,
+    monitor_in_flight: bool,
+    pending_idle_disable: Option<usize>,
 
-    // Save Profile modal state (dans Clusters & Fréquences)
+    // Enregistrement de profil (onglet Clusters)
     show_save_profile_modal: bool,
     save_mode_update: bool,
     new_profile_name: String,
     new_profile_desc: String,
     selected_update_profile_idx: usize,
+    pending_profile_delete: Option<usize>,
 
-    // Système & Refresh
+    // Système & rafraîchissement
+    worker: BackendWorker,
     stats: SystemStats,
     load_reader: CpuLoadReader,
     last_refresh: Instant,
+    snapshot_in_flight: bool,
+    snapshot_sync_drafts: bool,
+    pending_ops: usize,
+    /// Paramètres envoyés par cluster, pour comparer avec ce que le noyau retient.
+    pending_requests: BTreeMap<String, (String, u64, u64)>,
+    /// Clusters dont le brouillon doit survivre au rafraîchissement suivant
+    /// (une écriture refusée ne doit pas effacer la valeur choisie par l'utilisateur).
+    keep_drafts: BTreeSet<String>,
     logs: Vec<LogEntry>,
-    banner: Option<(bool, String)>,
+    banner: Option<Banner>,
     backend_error: Option<String>,
+    config_error: Option<String>,
+    last_idle_error: Option<String>,
 }
 
 impl CpupowerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         Self::configure_mobile_style(&cc.egui_ctx);
-        let cfg = load_config();
+        let (cfg, config_error) = load_config();
+
+        // Une mesure de charge a besoin de deux échantillons : on prend la référence
+        // tout de suite pour afficher une valeur dès la première frame.
+        let mut load_reader = CpuLoadReader::default();
+        let _ = load_reader.sample();
+        std::thread::sleep(Duration::from_millis(120));
+
         let mut app = Self {
             tab: Tab::Profiles,
+            worker: BackendWorker::spawn(cfg.settings.use_mock_backend),
             settings: cfg.settings,
             custom_profiles: cfg.custom_profiles,
             clusters: Vec::new(),
@@ -68,19 +108,29 @@ impl CpupowerApp {
             idle_monitor_active: false,
             idle_monitor_samples: Vec::new(),
             last_monitor_sample: Instant::now(),
+            monitor_in_flight: false,
+            pending_idle_disable: None,
             show_save_profile_modal: false,
             save_mode_update: false,
             new_profile_name: String::new(),
             new_profile_desc: String::new(),
             selected_update_profile_idx: 0,
+            pending_profile_delete: None,
             stats: SystemStats::default(),
-            load_reader: CpuLoadReader::default(),
+            load_reader,
             last_refresh: Instant::now(),
+            snapshot_in_flight: false,
+            snapshot_sync_drafts: true,
+            pending_ops: 0,
+            pending_requests: BTreeMap::new(),
+            keep_drafts: BTreeSet::new(),
             logs: Vec::new(),
             banner: None,
             backend_error: None,
+            config_error,
+            last_idle_error: None,
         };
-        app.refresh_all(true);
+        app.request_snapshot(true);
         app
     }
 
@@ -101,31 +151,19 @@ impl CpupowerApp {
         style.spacing.button_padding = Vec2::new(14.0, 12.0);
         style.spacing.interact_size = Vec2::new(44.0, 44.0);
         style.spacing.slider_rail_height = 8.0;
-        style.text_styles.insert(
-            egui::TextStyle::Body,
-            egui::FontId::proportional(15.5),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Button,
-            egui::FontId::proportional(15.5),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Heading,
-            egui::FontId::proportional(20.0),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Small,
-            egui::FontId::proportional(13.0),
-        );
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(15.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(15.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(13.0));
         ctx.set_style(style);
-    }
-
-    fn backend(&self) -> Box<dyn CpuBackend> {
-        if self.settings.use_mock_backend {
-            Box::new(MockBackend::new())
-        } else {
-            Box::new(CpucmdBackend)
-        }
     }
 
     fn now_hms() -> String {
@@ -140,7 +178,11 @@ impl CpupowerApp {
     }
 
     fn push_log(&mut self, command: String, ok: bool, message: String) {
-        self.banner = Some((ok, message.clone()));
+        self.banner = Some(Banner {
+            ok,
+            message: message.clone(),
+            shown_at: Instant::now(),
+        });
         self.logs.insert(
             0,
             LogEntry {
@@ -160,8 +202,9 @@ impl CpupowerApp {
             settings: self.settings.clone(),
             custom_profiles: self.custom_profiles.clone(),
         };
-        if let Err(e) = save_config(&cfg) {
-            self.push_log("save_config".to_string(), false, e);
+        match save_config(&cfg) {
+            Ok(_) => self.config_error = None,
+            Err(e) => self.push_log("save_config".to_string(), false, e),
         }
     }
 
@@ -171,12 +214,151 @@ impl CpupowerApp {
         list
     }
 
-    fn refresh_all(&mut self, sync_drafts: bool) {
-        let backend = self.backend();
-        match backend.read_clusters() {
+    // ---- Échanges avec le thread de travail ------------------------------------
+
+    fn request_snapshot(&mut self, sync_drafts: bool) {
+        if self.snapshot_in_flight {
+            self.snapshot_sync_drafts |= sync_drafts;
+            return;
+        }
+        let idle_index = if self.clusters.is_empty() {
+            Some(0)
+        } else {
+            Some(self.selected_idle_cluster_idx.min(self.clusters.len() - 1))
+        };
+        if self.worker.send(Request::Snapshot { idle_index }) {
+            self.snapshot_in_flight = true;
+            self.snapshot_sync_drafts = sync_drafts;
+        }
+        if let Some(load) = self.load_reader.sample() {
+            self.stats.cpu_usage_pct = Some(load);
+        }
+        self.last_refresh = Instant::now();
+    }
+
+    fn set_mock_backend(&mut self, mock: bool) {
+        self.keep_drafts.clear();
+        self.settings.use_mock_backend = mock;
+        self.worker.send(Request::SetMock(mock));
+        self.persist_config();
+        self.request_snapshot(true);
+    }
+
+    fn drain_worker(&mut self) {
+        while let Some(response) = self.worker.try_recv() {
+            match response {
+                Response::Snapshot(snapshot) => self.apply_snapshot(*snapshot),
+                Response::Applied {
+                    cpulist,
+                    result,
+                    applied,
+                } => {
+                    self.pending_ops = self.pending_ops.saturating_sub(1);
+                    match result {
+                        Ok(cmd) => {
+                            self.keep_drafts.remove(&cpulist);
+                            let requested = self.pending_requests.remove(&cpulist);
+                            match (requested, applied) {
+                                (Some((gov, min_khz, max_khz)), Some(policy)) => {
+                                    match policy.describe_mismatch(&gov, min_khz, max_khz) {
+                                        // Écart réel : le noyau a arrondi ou refusé.
+                                        Some(diff) => self.push_log(
+                                            cmd,
+                                            false,
+                                            format!(
+                                                "CPU {cpulist} : le noyau a retenu {} — {diff}.",
+                                                policy_summary(&policy)
+                                            ),
+                                        ),
+                                        None => self.push_log(
+                                            cmd,
+                                            true,
+                                            format!(
+                                                "Réglage appliqué sur CPU {cpulist} : {}.",
+                                                policy_summary(&policy)
+                                            ),
+                                        ),
+                                    }
+                                }
+                                _ => self.push_log(
+                                    cmd,
+                                    true,
+                                    format!("Réglage appliqué sur CPU {cpulist}."),
+                                ),
+                            }
+                        }
+                        Err(err) => {
+                            // On garde la valeur choisie : l'utilisateur peut réessayer.
+                            self.keep_drafts.insert(cpulist.clone());
+                            self.pending_requests.remove(&cpulist);
+                            self.push_log(
+                                format!("cpupower -c {cpulist} frequency-set"),
+                                false,
+                                err,
+                            );
+                        }
+                    }
+                    self.finish_pending_ops();
+                }
+                Response::IdleSet {
+                    cpulist,
+                    index,
+                    enable,
+                    result,
+                } => {
+                    self.pending_ops = self.pending_ops.saturating_sub(1);
+                    match result {
+                        Ok(cmd) => self.push_log(
+                            cmd,
+                            true,
+                            format!(
+                                "État idle {index} {} sur CPU {cpulist}.",
+                                if enable { "activé" } else { "désactivé" }
+                            ),
+                        ),
+                        Err(err) => self.push_log("cpupower idle-set".to_string(), false, err),
+                    }
+                    self.finish_pending_ops();
+                }
+                Response::ServiceConf { enable, result } => {
+                    self.pending_ops = self.pending_ops.saturating_sub(1);
+                    match result {
+                        Ok(cmd) => self.push_log(
+                            cmd,
+                            true,
+                            if enable {
+                                "Configuration sauvegardée et cpupower.service activé.".to_string()
+                            } else {
+                                "cpupower.service désactivé.".to_string()
+                            },
+                        ),
+                        Err(err) => {
+                            self.push_log("systemctl cpupower.service".to_string(), false, err)
+                        }
+                    }
+                    self.finish_pending_ops();
+                }
+                Response::Monitor(result) => {
+                    self.monitor_in_flight = false;
+                    match result {
+                        Ok(samples) => self.idle_monitor_samples = samples,
+                        Err(e) => {
+                            self.push_log("cpupower monitor -m Idle_Stats".to_string(), false, e);
+                            self.idle_monitor_active = false;
+                        }
+                    }
+                    self.last_monitor_sample = Instant::now();
+                }
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, snapshot: crate::worker::Snapshot) {
+        self.snapshot_in_flight = false;
+        match snapshot.clusters {
             Ok(clusters) => {
                 self.backend_error = None;
-                if sync_drafts || self.drafts.is_empty() {
+                if self.snapshot_sync_drafts || self.drafts.is_empty() {
                     self.drafts.clear();
                     for c in &clusters {
                         self.drafts.insert(c.cpulist.clone(), ClusterDraft::from(c));
@@ -185,57 +367,79 @@ impl CpupowerApp {
                 self.clusters = clusters;
             }
             Err(e) => {
+                // Pas de données valides : on n'affiche surtout pas les valeurs
+                // précédentes (ou simulées) comme si elles étaient réelles.
                 self.backend_error = Some(e);
+                self.clusters.clear();
+                self.drafts.clear();
+                self.idle_states.clear();
             }
         }
-
-        self.stats.soc_temp_c = backend.read_soc_temp_c();
-        if let Some(load) = self.load_reader.sample() {
-            self.stats.cpu_usage_pct = Some(load);
-        }
-        self.stats.cpupower_service_enabled = backend.is_service_enabled();
-
-        if let Some(cluster) = self.clusters.get(self.selected_idle_cluster_idx) {
-            match backend.read_idle_states(cluster.id) {
-                Ok(states) => self.idle_states = states,
-                Err(e) => self.push_log("cpupower idle-info".to_string(), false, e),
+        self.stats.soc_temp_c = snapshot.soc_temp_c;
+        self.stats.cpupower_service_enabled = snapshot.service_enabled;
+        match snapshot.idle_states {
+            Some(Ok(states)) => {
+                self.idle_states = states;
+                self.last_idle_error = None;
             }
+            Some(Err(e)) => {
+                self.idle_states.clear();
+                // Une entrée de journal par message distinct : pas d'inondation à 1 Hz.
+                if self.last_idle_error.as_deref() != Some(e.as_str()) {
+                    self.last_idle_error = Some(e.clone());
+                    self.push_log("cpupower idle-info".to_string(), false, e);
+                }
+            }
+            None => {}
         }
-        self.last_refresh = Instant::now();
+    }
+
+    fn finish_pending_ops(&mut self) {
+        if self.pending_ops == 0 {
+            self.request_snapshot(true);
+        }
     }
 
     fn apply_profile(&mut self, profile: &Profile) {
-        let backend = self.backend();
         let clusters_snapshot = self.clusters.clone();
-        let mut ok_count = 0usize;
+        if clusters_snapshot.is_empty() {
+            self.push_log(
+                "apply_profile".to_string(),
+                false,
+                "Aucun cluster cpufreq détecté : rien à appliquer.".to_string(),
+            );
+            return;
+        }
+        let mut sent = 0usize;
         for c in &clusters_snapshot {
             let resolved = resolve_profile_for_cluster(profile, c);
-            match backend.apply_cluster_policy(
-                &c.cpulist,
-                &resolved.governor,
-                resolved.min_freq_khz,
-                resolved.max_freq_khz,
-            ) {
-                Ok(cmd) => {
-                    ok_count += 1;
-                    self.push_log(
-                        cmd,
-                        true,
-                        format!("Profil « {} » appliqué sur CPU {}.", profile.name, c.cpulist),
-                    );
-                }
-                Err(err) => {
-                    self.push_log(
-                        format!("cpupower -c {} frequency-set", c.cpulist),
-                        false,
-                        err,
-                    );
-                    break;
-                }
+            if self.worker.send(Request::ApplyPolicy {
+                cpulist: c.cpulist.clone(),
+                governor: resolved.governor.clone(),
+                min_khz: resolved.min_freq_khz,
+                max_khz: resolved.max_freq_khz,
+            }) {
+                self.pending_requests.insert(
+                    c.cpulist.clone(),
+                    (
+                        resolved.governor,
+                        resolved.min_freq_khz,
+                        resolved.max_freq_khz,
+                    ),
+                );
+                self.pending_ops += 1;
+                sent += 1;
             }
         }
-        if ok_count > 0 {
-            self.refresh_all(true);
+        if sent > 0 {
+            self.banner = Some(Banner {
+                ok: true,
+                message: format!(
+                    "Profil « {} » en cours d'application sur {sent} cluster(s)…",
+                    profile.name
+                ),
+                shown_at: Instant::now(),
+            });
         }
     }
 
@@ -243,7 +447,6 @@ impl CpupowerApp {
         let Some(draft) = self.drafts.get(cpulist).cloned() else {
             return;
         };
-        let backend = self.backend();
         let targets: Vec<ClusterInfo> = if self.apply_to_all {
             self.clusters.clone()
         } else {
@@ -254,39 +457,64 @@ impl CpupowerApp {
                 .collect()
         };
 
+        let mut sent = 0usize;
         for t in targets {
             let min_f = t.snap_freq(draft.min_freq_khz);
             let max_f = t.snap_freq(draft.max_freq_khz).max(min_f);
-            let gov = if t.available_governors.contains(&draft.governor) {
+            let gov = if t.available_governors.is_empty()
+                || t.available_governors.contains(&draft.governor)
+            {
                 draft.governor.clone()
             } else {
                 t.governor.clone()
             };
-            match backend.apply_cluster_policy(&t.cpulist, &gov, min_f, max_f) {
-                Ok(cmd) => {
-                    self.push_log(
-                        cmd,
-                        true,
-                        format!("Réglage appliqué sur CPU {}.", t.cpulist),
-                    );
-                }
-                Err(err) => {
-                    self.push_log(
-                        format!("cpupower -c {} frequency-set", t.cpulist),
-                        false,
-                        err,
-                    );
-                    return;
-                }
+            if self.worker.send(Request::ApplyPolicy {
+                cpulist: t.cpulist.clone(),
+                governor: gov.clone(),
+                min_khz: min_f,
+                max_khz: max_f,
+            }) {
+                self.pending_requests
+                    .insert(t.cpulist.clone(), (gov, min_f, max_f));
+                self.pending_ops += 1;
+                sent += 1;
             }
         }
-        self.refresh_all(true);
+        if sent == 0 {
+            self.push_log(
+                "apply_cluster_draft".to_string(),
+                false,
+                "Aucune commande n'a pu être envoyée.".to_string(),
+            );
+        } else if self.apply_to_all && sent > 1 {
+            self.banner = Some(Banner {
+                ok: true,
+                message: format!(
+                    "Application sur {sent} clusters : une authentification Polkit par cluster."
+                ),
+                shown_at: Instant::now(),
+            });
+        }
+    }
+
+    fn delete_profile(&mut self, custom_idx: usize) {
+        self.pending_profile_delete = None;
+        if custom_idx >= self.custom_profiles.len() {
+            return;
+        }
+        let removed = self.custom_profiles.remove(custom_idx);
+        self.persist_config();
+        self.push_log(
+            "delete_profile".to_string(),
+            true,
+            format!("Profil « {} » supprimé.", removed.name),
+        );
     }
 
     fn card_frame() -> egui::Frame {
         egui::Frame::NONE
             .fill(CARD_BG)
-            .stroke(Stroke::new(1.0, CARD_STROKE))
+            .stroke(Stroke::new(1.0_f32, CARD_STROKE))
             .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::same(14))
     }
@@ -299,6 +527,8 @@ impl CpupowerApp {
             _ => TEXT_MUTED,
         }
     }
+
+    // ---- Interface -------------------------------------------------------------
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
@@ -315,22 +545,27 @@ impl CpupowerApp {
                 let refresh_btn = egui::Button::new(RichText::new("↻").size(18.0))
                     .min_size(Vec2::new(44.0, 44.0));
                 if ui.add(refresh_btn).clicked() {
-                    self.refresh_all(false);
+                    self.keep_drafts.clear();
+                    self.request_snapshot(true);
+                }
+                if self.pending_ops > 0 || self.snapshot_in_flight {
+                    ui.add(egui::Spinner::new().size(16.0));
                 }
             });
         });
 
-        if let Some((ok, msg)) = &self.banner {
-            let color = if *ok { ACCENT_GREEN } else { ACCENT_RED };
+        if let Some(banner) = &self.banner {
+            let color = if banner.ok { ACCENT_GREEN } else { ACCENT_RED };
             egui::Frame::NONE
                 .fill(Color32::from_rgb(20, 24, 34))
-                .stroke(Stroke::new(1.0, color))
+                .stroke(Stroke::new(1.0_f32, color))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(msg).size(13.0).color(color));
-                    });
+                    ui.add(
+                        egui::Label::new(RichText::new(&banner.message).size(13.0).color(color))
+                            .wrap(),
+                    );
                 });
         }
 
@@ -339,16 +574,39 @@ impl CpupowerApp {
         if let Some(err) = self.backend_error.clone() {
             egui::Frame::NONE
                 .fill(Color32::from_rgb(40, 18, 20))
-                .stroke(Stroke::new(1.0, ACCENT_RED))
+                .stroke(Stroke::new(1.0_f32, ACCENT_RED))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(format!("Erreur backend : {err}")).size(13.0).color(ACCENT_RED));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Erreur backend : {err}"))
+                                .size(13.0)
+                                .color(ACCENT_RED),
+                        )
+                        .wrap(),
+                    );
                     if ui.button("Activer le mode simulation (test)").clicked() {
-                        self.settings.use_mock_backend = true;
-                        self.persist_config();
-                        self.refresh_all(true);
+                        self.set_mock_backend(true);
                     }
+                });
+        }
+
+        if let Some(err) = self.config_error.clone() {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(40, 32, 18))
+                .stroke(Stroke::new(1.0_f32, ACCENT_ORANGE))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Configuration : {err}"))
+                                .size(13.0)
+                                .color(ACCENT_ORANGE),
+                        )
+                        .wrap(),
+                    );
                 });
         }
     }
@@ -369,28 +627,32 @@ impl CpupowerApp {
                     CARD_BG
                 };
                 let text_color = if active { ACCENT_BLUE } else { Color32::WHITE };
-                let btn = egui::Button::new(RichText::new(label).size(14.0).color(text_color).strong())
-                    .fill(fill)
-                    .stroke(Stroke::new(
-                        if active { 1.5 } else { 1.0 },
-                        if active { ACCENT_BLUE } else { CARD_STROKE },
-                    ))
-                    .min_size(Vec2::new(cols[idx].available_width(), 48.0));
+                let btn =
+                    egui::Button::new(RichText::new(label).size(14.0).color(text_color).strong())
+                        .fill(fill)
+                        .stroke(Stroke::new(
+                            if active { 1.5_f32 } else { 1.0_f32 },
+                            if active { ACCENT_BLUE } else { CARD_STROKE },
+                        ))
+                        .min_size(Vec2::new(cols[idx].available_width(), 48.0));
                 if cols[idx].add(btn).clicked() {
                     self.tab = tab;
-                    if tab == Tab::Idle {
-                        self.refresh_all(false);
-                    }
+                    self.pending_profile_delete = None;
+                    self.pending_idle_disable = None;
+                    self.request_snapshot(false);
                 }
             }
         });
     }
 
     fn render_profiles_tab(&mut self, ui: &mut egui::Ui) {
-        // Carte état global (Température + Charge CPU)
         Self::card_frame().show(ui, |ui| {
             ui.columns(2, |cols| {
-                cols[0].label(RichText::new("Température SoC").size(13.0).color(TEXT_MUTED));
+                cols[0].label(
+                    RichText::new("Température SoC")
+                        .size(13.0)
+                        .color(TEXT_MUTED),
+                );
                 let temp_text = self
                     .stats
                     .soc_temp_c
@@ -399,7 +661,8 @@ impl CpupowerApp {
                 let temp_col = match self.stats.soc_temp_c {
                     Some(t) if t >= 70.0 => ACCENT_RED,
                     Some(t) if t >= 55.0 => ACCENT_ORANGE,
-                    _ => ACCENT_GREEN,
+                    Some(_) => ACCENT_GREEN,
+                    None => TEXT_MUTED,
                 };
                 cols[0].label(RichText::new(temp_text).size(24.0).color(temp_col).strong());
 
@@ -408,8 +671,13 @@ impl CpupowerApp {
                     .stats
                     .cpu_usage_pct
                     .map(|l| format!("{l:.0} %"))
-                    .unwrap_or_else(|| "—".to_string());
-                cols[1].label(RichText::new(load_text).size(24.0).color(ACCENT_BLUE).strong());
+                    .unwrap_or_else(|| "N/D".to_string());
+                cols[1].label(
+                    RichText::new(load_text)
+                        .size(24.0)
+                        .color(ACCENT_BLUE)
+                        .strong(),
+                );
             });
         });
 
@@ -417,68 +685,107 @@ impl CpupowerApp {
         ui.label(RichText::new("Profils rapides").size(17.0).strong());
 
         let profiles = self.all_profiles();
+        let builtin_count = profiles.iter().filter(|p| p.builtin).count();
         let mut to_apply: Option<Profile> = None;
-        let mut to_delete: Option<String> = None;
+        let mut delete_request: Option<usize> = None;
+        let mut delete_confirm: Option<usize> = None;
+        let mut cancel_delete = false;
 
-        for p in &profiles {
+        for (idx, p) in profiles.iter().enumerate() {
+            let custom_idx = idx.checked_sub(builtin_count).filter(|_| !p.builtin);
+            let confirming = custom_idx.is_some() && custom_idx == self.pending_profile_delete;
             Self::card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let badge_col = Self::governor_color(&p.default_governor);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&p.name).size(17.0).strong());
-                            let kind = if p.builtin { "intégré" } else { "perso" };
-                            ui.label(RichText::new(format!("({kind})")).size(12.0).color(TEXT_MUTED));
-                        });
-                        ui.label(RichText::new(&p.description).size(13.0).color(TEXT_MUTED));
-                        ui.label(
-                            RichText::new(format!("Governor cible : {}", p.default_governor))
-                                .size(12.5)
-                                .color(badge_col),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(&p.name).size(17.0).strong());
+                    let kind = if p.builtin { "intégré" } else { "perso" };
+                    ui.label(
+                        RichText::new(format!("({kind})"))
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+                // Description enveloppée : elle ne passe plus sous le bouton.
+                ui.add(
+                    egui::Label::new(RichText::new(&p.description).size(13.0).color(TEXT_MUTED))
+                        .wrap(),
+                );
+                ui.label(
+                    RichText::new(format!("Governor cible : {}", p.default_governor))
+                        .size(12.5)
+                        .color(Self::governor_color(&p.default_governor)),
+                );
+                ui.add_space(4.0);
+
+                if confirming {
+                    ui.label(
+                        RichText::new("Supprimer définitivement ce profil ?")
+                            .size(12.5)
+                            .color(ACCENT_ORANGE),
+                    );
+                }
+                let apply_width = if custom_idx.is_some() {
+                    (ui.available_width() - 118.0).max(120.0)
+                } else {
+                    ui.available_width()
+                };
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Appliquer").strong())
+                                .fill(Color32::from_rgb(28, 72, 128))
+                                .min_size(Vec2::new(apply_width, 44.0)),
+                        )
+                        .clicked()
+                    {
+                        to_apply = Some(p.clone());
+                    }
+                    if let Some(custom_idx) = custom_idx {
+                        let label = if confirming { "Confirmer ✕" } else { "✕" };
+                        let width = if confirming { 108.0 } else { 44.0 };
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Appliquer").strong())
-                                    .fill(Color32::from_rgb(28, 72, 128))
-                                    .min_size(Vec2::new(98.0, 44.0)),
+                                egui::Button::new(RichText::new(label).color(ACCENT_RED))
+                                    .min_size(Vec2::new(width, 44.0)),
                             )
                             .clicked()
                         {
-                            to_apply = Some(p.clone());
-                        }
-                        if !p.builtin {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("✕").color(ACCENT_RED))
-                                        .min_size(Vec2::new(40.0, 44.0)),
-                                )
-                                .clicked()
-                            {
-                                to_delete = Some(p.name.clone());
+                            if confirming {
+                                delete_confirm = Some(custom_idx);
+                            } else {
+                                delete_request = Some(custom_idx);
                             }
                         }
-                    });
+                    }
                 });
+                if confirming && ui.small_button("Annuler la suppression").clicked() {
+                    cancel_delete = true;
+                }
             });
         }
 
         if let Some(p) = to_apply {
             self.apply_profile(&p);
         }
-        if let Some(name) = to_delete {
-            self.custom_profiles.retain(|p| p.name != name);
-            self.persist_config();
-            self.push_log(
-                "delete_profile".to_string(),
-                true,
-                format!("Profil « {name} » supprimé."),
-            );
+        if let Some(idx) = delete_request {
+            self.pending_profile_delete = Some(idx);
+        }
+        if let Some(idx) = delete_confirm {
+            self.delete_profile(idx);
+        }
+        if cancel_delete {
+            self.pending_profile_delete = None;
         }
 
         ui.add_space(4.0);
         ui.label(RichText::new("État des clusters").size(17.0).strong());
+
+        if self.clusters.is_empty() {
+            ui.label(
+                RichText::new("Aucun cluster cpufreq détecté.")
+                    .size(13.0)
+                    .color(TEXT_MUTED),
+            );
+        }
 
         for c in &self.clusters {
             Self::card_frame().show(ui, |ui| {
@@ -493,26 +800,28 @@ impl CpupowerApp {
                         );
                     });
                 });
-                ui.label(
-                    RichText::new(ClusterInfo::format_freq(c.cur_freq_khz))
-                        .size(22.0)
-                        .strong(),
-                );
+                ui.label(RichText::new(c.format_cur_freq()).size(22.0).strong());
                 let pb = egui::ProgressBar::new(c.cur_ratio())
                     .desired_height(10.0)
                     .fill(Self::governor_color(&c.governor));
                 ui.add(pb);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Min : {}", ClusterInfo::format_freq(c.min_freq_khz)))
-                            .size(12.5)
-                            .color(TEXT_MUTED),
+                        RichText::new(format!(
+                            "Min : {}",
+                            ClusterInfo::format_freq(c.min_freq_khz)
+                        ))
+                        .size(12.5)
+                        .color(TEXT_MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("Max : {}", ClusterInfo::format_freq(c.max_freq_khz)))
-                                .size(12.5)
-                                .color(TEXT_MUTED),
+                            RichText::new(format!(
+                                "Max : {}",
+                                ClusterInfo::format_freq(c.max_freq_khz)
+                            ))
+                            .size(12.5)
+                            .color(TEXT_MUTED),
                         );
                     });
                 });
@@ -521,7 +830,6 @@ impl CpupowerApp {
     }
 
     fn render_clusters_tab(&mut self, ui: &mut egui::Ui) {
-        // Barre d'actions : Synchroniser + Sauvegarder profil
         Self::card_frame().show(ui, |ui| {
             ui.checkbox(
                 &mut self.apply_to_all,
@@ -529,7 +837,9 @@ impl CpupowerApp {
             );
             ui.add_space(4.0);
             let save_btn = egui::Button::new(
-                RichText::new("💾 Sauvegarder comme profil…").size(15.0).strong(),
+                RichText::new("💾 Sauvegarder comme profil…")
+                    .size(15.0)
+                    .strong(),
             )
             .fill(Color32::from_rgb(24, 92, 68))
             .min_size(Vec2::new(ui.available_width(), 46.0));
@@ -541,10 +851,13 @@ impl CpupowerApp {
             }
         });
 
-        // Formulaire intégré : créer nouveau profil OU mettre à jour un profil existant
         if self.show_save_profile_modal {
             Self::card_frame().show(ui, |ui| {
-                ui.label(RichText::new("Enregistrer la configuration actuelle").size(16.0).strong());
+                ui.label(
+                    RichText::new("Enregistrer la configuration actuelle")
+                        .size(16.0)
+                        .strong(),
+                );
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.save_mode_update, false, "Nouveau profil");
                     ui.add_enabled_ui(!self.custom_profiles.is_empty(), |ui| {
@@ -563,7 +876,11 @@ impl CpupowerApp {
                             .hint_text("ex: Jeu, Lecture, Nuit…")
                             .desired_width(f32::INFINITY),
                     );
-                    ui.label(RichText::new("Description (optionnelle)").size(13.0).color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new("Description (optionnelle)")
+                            .size(13.0)
+                            .color(TEXT_MUTED),
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_profile_desc)
                             .hint_text("ex: Petits cœurs fluides, Prime bridé")
@@ -581,7 +898,11 @@ impl CpupowerApp {
                         .width(ui.available_width())
                         .show_ui(ui, |ui| {
                             for (i, p) in self.custom_profiles.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected_update_profile_idx, i, &p.name);
+                                ui.selectable_value(
+                                    &mut self.selected_update_profile_idx,
+                                    i,
+                                    &p.name,
+                                );
                             }
                         });
                 }
@@ -603,8 +924,9 @@ impl CpupowerApp {
             });
         }
 
-        // Cartes de réglage par cluster
         let clusters_snapshot = self.clusters.clone();
+        let apply_to_all = self.apply_to_all;
+        let show_preview = self.settings.show_command_preview;
         let mut apply_target: Option<String> = None;
 
         for c in &clusters_snapshot {
@@ -618,7 +940,7 @@ impl CpupowerApp {
                 ui.label(
                     RichText::new(format!(
                         "Actuel : {} • Pilote : {}",
-                        ClusterInfo::format_freq(c.cur_freq_khz),
+                        c.format_cur_freq(),
                         c.driver
                     ))
                     .size(12.5)
@@ -626,18 +948,23 @@ impl CpupowerApp {
                 );
                 ui.add_space(4.0);
 
-                // Governor
                 ui.label(RichText::new("Governor").size(13.0).color(TEXT_MUTED));
                 egui::ComboBox::from_id_salt(format!("gov_{}", c.cpulist))
-                    .selected_text(&draft.governor)
+                    .selected_text(draft.governor.clone())
                     .width(ui.available_width())
                     .show_ui(ui, |ui| {
+                        if c.available_governors.is_empty() {
+                            ui.label(
+                                RichText::new("Aucun governor rapporté par cpupower")
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
                         for g in &c.available_governors {
                             ui.selectable_value(&mut draft.governor, g.clone(), g);
                         }
                     });
 
-                // Fréquence MIN
                 ui.label(
                     RichText::new(format!(
                         "Fréquence min : {}",
@@ -674,7 +1001,6 @@ impl CpupowerApp {
                     draft.max_freq_khz = draft.min_freq_khz;
                 }
 
-                // Fréquence MAX
                 ui.label(
                     RichText::new(format!(
                         "Fréquence max : {}",
@@ -711,20 +1037,37 @@ impl CpupowerApp {
                     draft.min_freq_khz = draft.max_freq_khz;
                 }
 
-                if self.settings.show_command_preview {
-                    let target = if self.apply_to_all {
-                        "all"
+                if show_preview {
+                    // « Appliquer à tous » émet une commande par cluster : l'aperçu
+                    // liste donc les commandes réelles au lieu d'un `-c all` trompeur.
+                    let preview = if apply_to_all {
+                        clusters_snapshot
+                            .iter()
+                            .map(|t| {
+                                let min_f = t.snap_freq(draft.min_freq_khz);
+                                let max_f = t.snap_freq(draft.max_freq_khz).max(min_f);
+                                format!(
+                                    "pkexec cpupower -c {} frequency-set -g {} -d {min_f}kHz -u {max_f}kHz",
+                                    t.cpulist, draft.governor
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     } else {
-                        c.cpulist.as_str()
+                        format!(
+                            "pkexec cpupower -c {} frequency-set -g {} -d {}kHz -u {}kHz",
+                            c.cpulist, draft.governor, draft.min_freq_khz, draft.max_freq_khz
+                        )
                     };
-                    let preview = format!(
-                        "pkexec cpupower -c {target} frequency-set -g {} -d {}kHz -u {}kHz",
-                        draft.governor, draft.min_freq_khz, draft.max_freq_khz
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(preview).size(11.5).monospace().color(TEXT_MUTED),
+                        )
+                        .wrap(),
                     );
-                    ui.label(RichText::new(preview).size(11.5).monospace().color(TEXT_MUTED));
                 }
 
-                let btn_label = if self.apply_to_all {
+                let btn_label = if apply_to_all {
                     "Appliquer à tous les clusters"
                 } else {
                     "Appliquer ce cluster"
@@ -765,6 +1108,22 @@ impl CpupowerApp {
         }
     }
 
+    /// Un nom de profil déjà utilisé (intégré ou perso) est refusé.
+    fn profile_name_exists(list: &[Profile], name: &str) -> bool {
+        let needle = name.trim().to_lowercase();
+        list.iter().any(|p| p.name.trim().to_lowercase() == needle)
+    }
+
+    /// Pourcentage (0..=100) d'une fréquence dans la plage matérielle d'un cluster.
+    fn freq_pct(cluster: &ClusterInfo, khz: u64) -> u8 {
+        let span = cluster.hw_max_khz.saturating_sub(cluster.hw_min_khz);
+        if span == 0 {
+            return 100;
+        }
+        let clamped = khz.clamp(cluster.hw_min_khz, cluster.hw_max_khz);
+        (((clamped - cluster.hw_min_khz) * 100) / span) as u8
+    }
+
     fn commit_save_profile(&mut self) {
         let mut map = BTreeMap::new();
         let mut default_gov = "schedutil".to_string();
@@ -787,19 +1146,41 @@ impl CpupowerApp {
             );
         }
 
+        // Repli en pourcentage : si la topologie change (mise à jour de noyau, autre
+        // appareil), le profil garde des limites proportionnelles au lieu de 0..100 %.
+        let reference = self.clusters.first().and_then(|c| {
+            let draft = self.drafts.get(&c.cpulist)?;
+            Some((
+                Self::freq_pct(c, draft.min_freq_khz),
+                Self::freq_pct(c, draft.max_freq_khz),
+            ))
+        });
+
         if self.save_mode_update {
-            if let Some(existing) = self.custom_profiles.get_mut(self.selected_update_profile_idx) {
-                existing.default_governor = default_gov;
-                existing.clusters = map;
-                let updated_name = existing.name.clone();
-                self.persist_config();
+            let idx = self.selected_update_profile_idx;
+            let Some(name) = self.custom_profiles.get(idx).map(|p| p.name.clone()) else {
                 self.push_log(
                     "update_profile".to_string(),
-                    true,
-                    format!("Profil « {updated_name} » mis à jour."),
+                    false,
+                    "Aucun profil à mettre à jour.".to_string(),
                 );
-                self.show_save_profile_modal = false;
+                return;
+            };
+            if let Some(existing) = self.custom_profiles.get_mut(idx) {
+                existing.default_governor = default_gov;
+                existing.clusters = map;
+                if let Some((min_pct, max_pct)) = reference {
+                    existing.default_min_pct = Some(min_pct);
+                    existing.default_max_pct = Some(max_pct);
+                }
             }
+            self.persist_config();
+            self.push_log(
+                "update_profile".to_string(),
+                true,
+                format!("Profil « {name} » mis à jour."),
+            );
+            self.show_save_profile_modal = false;
         } else {
             let name = self.new_profile_name.trim().to_string();
             if name.is_empty() {
@@ -807,6 +1188,14 @@ impl CpupowerApp {
                     "save_profile".to_string(),
                     false,
                     "Veuillez saisir un nom pour le nouveau profil.".to_string(),
+                );
+                return;
+            }
+            if Self::profile_name_exists(&self.all_profiles(), &name) {
+                self.push_log(
+                    "save_profile".to_string(),
+                    false,
+                    format!("Un profil nommé « {name} » existe déjà."),
                 );
                 return;
             }
@@ -820,8 +1209,8 @@ impl CpupowerApp {
                 description: desc,
                 builtin: false,
                 default_governor: default_gov,
-                default_min_pct: None,
-                default_max_pct: None,
+                default_min_pct: reference.map(|(min_pct, _)| min_pct),
+                default_max_pct: reference.map(|(_, max_pct)| max_pct),
                 clusters: map,
             });
             self.new_profile_name.clear();
@@ -845,8 +1234,13 @@ impl CpupowerApp {
             self.selected_idle_cluster_idx = 0;
         }
 
+        let mut reload = false;
         Self::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Cluster analysé").size(13.0).color(TEXT_MUTED));
+            ui.label(
+                RichText::new("Cluster analysé")
+                    .size(13.0)
+                    .color(TEXT_MUTED),
+            );
             let selected_label = self.clusters[self.selected_idle_cluster_idx].label.clone();
             let mut changed = false;
             egui::ComboBox::from_id_salt("idle_cluster_combo")
@@ -863,7 +1257,7 @@ impl CpupowerApp {
                     }
                 });
             if changed {
-                self.refresh_all(false);
+                reload = true;
             }
             ui.label(
                 RichText::new("⚠ Désactiver un état de veille profond augmente la consommation.")
@@ -871,77 +1265,151 @@ impl CpupowerApp {
                     .color(ACCENT_ORANGE),
             );
         });
+        if reload {
+            self.idle_states.clear();
+            self.request_snapshot(false);
+        }
 
-        let target_cpulist = self.clusters[self.selected_idle_cluster_idx].cpulist.clone();
-        let mut toggle_req: Option<(usize, bool)> = None;
+        let target_cpulist = self
+            .clusters
+            .get(self.selected_idle_cluster_idx)
+            .map(|c| c.cpulist.clone())
+            .unwrap_or_default();
+        let mut action: Option<IdleAction> = None;
 
-        for st in &self.idle_states {
+        if self.idle_states.is_empty() {
             Self::card_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(format!("State {} : {}", st.index, st.name))
-                                .size(15.5)
-                                .strong(),
-                        );
-                        if !st.description.is_empty() {
-                            ui.label(RichText::new(&st.description).size(12.5).color(TEXT_MUTED));
-                        }
-                        ui.label(
-                            RichText::new(format!(
-                                "Latence : {} µs • Usage : {}",
-                                st.latency_us, st.usage
-                            ))
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let enabled = !st.disabled;
-                        let label = if enabled { "Actif" } else { "Désactivé" };
-                        let fill = if enabled {
-                            Color32::from_rgb(24, 92, 68)
-                        } else {
-                            Color32::from_rgb(76, 32, 32)
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(label).strong())
-                                    .fill(fill)
-                                    .min_size(Vec2::new(96.0, 44.0)),
-                            )
-                            .clicked()
-                        {
-                            toggle_req = Some((st.index, !enabled));
-                        }
-                    });
-                });
+                ui.label(
+                    RichText::new("Aucun état de veille rapporté pour ce cluster.")
+                        .size(14.0)
+                        .strong(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "cpuidle n'expose aucun état pour ces CPU, ou la lecture a échoué \
+                             (détail dans le journal de l'onglet Réglages).",
+                        )
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
             });
         }
 
-        if let Some((idx, enable)) = toggle_req {
-            let backend = self.backend();
-            match backend.set_idle_state(&target_cpulist, idx, enable) {
-                Ok(cmd) => {
-                    self.push_log(
-                        cmd,
-                        true,
-                        format!(
-                            "État idle {idx} {} sur CPU {target_cpulist}.",
-                            if enable { "activé" } else { "désactivé" }
-                        ),
-                    );
-                    self.refresh_all(false);
+        for st in &self.idle_states {
+            let confirming = self.pending_idle_disable == Some(st.index);
+            Self::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("State {} : {}", st.index, st.name))
+                        .size(15.5)
+                        .strong(),
+                );
+                if !st.description.is_empty() {
+                    ui.label(RichText::new(&st.description).size(12.5).color(TEXT_MUTED));
                 }
-                Err(err) => {
-                    self.push_log("cpupower idle-set".to_string(), false, err);
+                ui.label(
+                    RichText::new(format!(
+                        "Latence : {} µs • Usage : {}",
+                        st.latency_us, st.usage
+                    ))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+
+                if st.index == 0 {
+                    ui.label(
+                        RichText::new("État de veille de base : non désactivable.")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                    return;
+                }
+
+                if st.disabled {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Réactiver").strong())
+                                .fill(Color32::from_rgb(24, 92, 68))
+                                .min_size(Vec2::new(ui.available_width(), 44.0)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(IdleAction::Enable(st.index));
+                    }
+                } else if confirming {
+                    ui.label(
+                        RichText::new(
+                            "Confirmer la désactivation ? Cela augmente la consommation.",
+                        )
+                        .size(12.5)
+                        .color(ACCENT_ORANGE),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Confirmer").strong())
+                                    .fill(Color32::from_rgb(96, 40, 40))
+                                    .min_size(Vec2::new(140.0, 44.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(IdleAction::Disable(st.index));
+                        }
+                        if ui
+                            .add(egui::Button::new("Annuler").min_size(Vec2::new(96.0, 44.0)))
+                            .clicked()
+                        {
+                            action = Some(IdleAction::Cancel);
+                        }
+                    });
+                } else if ui
+                    .add(
+                        egui::Button::new(RichText::new("Désactiver").strong())
+                            .fill(Color32::from_rgb(76, 32, 32))
+                            .min_size(Vec2::new(ui.available_width(), 44.0)),
+                    )
+                    .clicked()
+                {
+                    action = Some(IdleAction::AskConfirm(st.index));
+                }
+            });
+        }
+
+        match action {
+            Some(IdleAction::AskConfirm(idx)) => self.pending_idle_disable = Some(idx),
+            Some(IdleAction::Cancel) => self.pending_idle_disable = None,
+            Some(IdleAction::Disable(idx)) => {
+                self.pending_idle_disable = None;
+                if self.worker.send(Request::SetIdleState {
+                    cpulist: target_cpulist,
+                    index: idx,
+                    enable: false,
+                }) {
+                    self.pending_ops += 1;
                 }
             }
+            Some(IdleAction::Enable(idx)) => {
+                if self.worker.send(Request::SetIdleState {
+                    cpulist: target_cpulist,
+                    index: idx,
+                    enable: true,
+                }) {
+                    self.pending_ops += 1;
+                }
+            }
+            None => {}
         }
 
         ui.add_space(4.0);
         Self::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Statistiques de résidence (Idle_Stats)").size(16.0).strong());
+            ui.label(
+                RichText::new("Statistiques de résidence (Idle_Stats)")
+                    .size(16.0)
+                    .strong(),
+            );
             ui.horizontal(|ui| {
                 let mon_label = if self.idle_monitor_active {
                     "⏸ Pause suivi"
@@ -955,49 +1423,52 @@ impl CpupowerApp {
                     self.idle_monitor_active = !self.idle_monitor_active;
                     self.last_monitor_sample = Instant::now();
                 }
-                if ui
-                    .add(egui::Button::new("Mesurer maintenant").min_size(Vec2::new(140.0, 44.0)))
-                    .clicked()
-                {
-                    self.run_monitor_sample();
+                let measure = ui.add_enabled(
+                    !self.monitor_in_flight,
+                    egui::Button::new("Mesurer maintenant").min_size(Vec2::new(140.0, 44.0)),
+                );
+                if measure.clicked() {
+                    self.request_monitor_sample();
                 }
             });
+            if self.monitor_in_flight {
+                ui.label(
+                    RichText::new("Mesure en cours (0,5 s) dans le thread de fond…")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+            }
 
             for s in &self.idle_monitor_samples {
-                ui.label(
-                    RichText::new(format!("CPU {}", s.cpu))
-                        .size(13.5)
-                        .strong(),
-                );
+                ui.label(RichText::new(format!("CPU {}", s.cpu)).size(13.5).strong());
                 let line = s
                     .residencies
                     .iter()
                     .map(|(k, v)| format!("{k}: {v:.1}%"))
                     .collect::<Vec<_>>()
                     .join("   •   ");
-                ui.label(RichText::new(line).size(12.5).color(TEXT_MUTED));
+                ui.add(egui::Label::new(RichText::new(line).size(12.5).color(TEXT_MUTED)).wrap());
             }
         });
     }
 
-    fn run_monitor_sample(&mut self) {
-        let backend = self.backend();
-        match backend.sample_idle_monitor() {
-            Ok(samples) => {
-                self.idle_monitor_samples = samples;
-            }
-            Err(e) => {
-                self.push_log("cpupower monitor -m Idle_Stats".to_string(), false, e);
-                self.idle_monitor_active = false;
-            }
+    fn request_monitor_sample(&mut self) {
+        if self.monitor_in_flight {
+            return;
+        }
+        if self.worker.send(Request::MonitorSample) {
+            self.monitor_in_flight = true;
         }
         self.last_monitor_sample = Instant::now();
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
-        // Rafraîchissement
         Self::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Rafraîchissement & Batterie").size(16.0).strong());
+            ui.label(
+                RichText::new("Rafraîchissement & Batterie")
+                    .size(16.0)
+                    .strong(),
+            );
             ui.horizontal_wrapped(|ui| {
                 for (val, label) in [
                     (0.0, "Manuel"),
@@ -1032,25 +1503,28 @@ impl CpupowerApp {
             {
                 self.persist_config();
             }
+            let mut mock = self.settings.use_mock_backend;
             if ui
                 .checkbox(
-                    &mut self.settings.use_mock_backend,
+                    &mut mock,
                     "Mode simulation (Mock SM8250, sans cpupower réel)",
                 )
                 .changed()
             {
-                self.persist_config();
-                self.refresh_all(true);
+                self.set_mock_backend(mock);
             }
         });
 
-        // Persistance systemd
         Self::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Persistance au démarrage (systemd)").size(16.0).strong());
+            ui.label(
+                RichText::new("Persistance au démarrage (systemd)")
+                    .size(16.0)
+                    .strong(),
+            );
             let status_str = match self.stats.cpupower_service_enabled {
                 Some(true) => "cpupower.service : activé",
                 Some(false) => "cpupower.service : désactivé",
-                None => "cpupower.service : état inconnu",
+                None => "cpupower.service : état inconnu (unité absente ?)",
             };
             ui.label(RichText::new(status_str).size(13.0).color(TEXT_MUTED));
 
@@ -1060,47 +1534,58 @@ impl CpupowerApp {
                     .size(12.5)
                     .color(ACCENT_BLUE),
             );
-            ui.label(RichText::new(&conf_preview).size(12.0).monospace().color(TEXT_MUTED));
-
-            ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Écrire & Activer").strong())
-                            .fill(Color32::from_rgb(28, 72, 128))
-                            .min_size(Vec2::new(140.0, 44.0)),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&conf_preview)
+                        .size(12.0)
+                        .monospace()
+                        .color(TEXT_MUTED),
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "cpupower.service n'applique qu'un governor et une plage uniques : \
+                         les limites par cluster figurent en commentaire.",
                     )
-                    .clicked()
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                )
+                .wrap(),
+            );
+
+            let busy = self.pending_ops > 0;
+            ui.horizontal(|ui| {
+                let write_btn = ui.add_enabled(
+                    !busy,
+                    egui::Button::new(RichText::new("Écrire & Activer").strong())
+                        .fill(Color32::from_rgb(28, 72, 128))
+                        .min_size(Vec2::new(140.0, 44.0)),
+                );
+                if write_btn.clicked()
+                    && self.worker.send(Request::WriteServiceConf {
+                        content: conf_preview.clone(),
+                        enable: true,
+                    })
                 {
-                    let backend = self.backend();
-                    match backend.write_systemd_config(&conf_preview, true) {
-                        Ok(cmd) => self.push_log(
-                            cmd,
-                            true,
-                            "Configuration sauvegardée et cpupower.service activé.".to_string(),
-                        ),
-                        Err(e) => self.push_log("systemctl enable cpupower".to_string(), false, e),
-                    }
-                    self.refresh_all(false);
+                    self.pending_ops += 1;
                 }
-                if ui
-                    .add(egui::Button::new("Désactiver").min_size(Vec2::new(110.0, 44.0)))
-                    .clicked()
+                let disable_btn = ui.add_enabled(
+                    !busy,
+                    egui::Button::new("Désactiver").min_size(Vec2::new(110.0, 44.0)),
+                );
+                if disable_btn.clicked()
+                    && self.worker.send(Request::WriteServiceConf {
+                        content: conf_preview.clone(),
+                        enable: false,
+                    })
                 {
-                    let backend = self.backend();
-                    match backend.write_systemd_config(&conf_preview, false) {
-                        Ok(cmd) => self.push_log(
-                            cmd,
-                            true,
-                            "cpupower.service désactivé.".to_string(),
-                        ),
-                        Err(e) => self.push_log("systemctl disable cpupower".to_string(), false, e),
-                    }
-                    self.refresh_all(false);
+                    self.pending_ops += 1;
                 }
             });
         });
 
-        // Reset rapide
         Self::card_frame().show(ui, |ui| {
             ui.label(RichText::new("Sécurité").size(16.0).strong());
             if ui
@@ -1110,26 +1595,47 @@ impl CpupowerApp {
                 )
                 .clicked()
             {
-                if let Some(bal) = builtin_profiles().into_iter().find(|p| p.name == "Équilibré") {
+                if let Some(bal) = builtin_profiles()
+                    .into_iter()
+                    .find(|p| p.name == "Équilibré")
+                {
                     self.apply_profile(&bal);
                 }
             }
         });
 
-        // Journal
         Self::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Journal des dernières actions").size(16.0).strong());
+            ui.label(
+                RichText::new("Journal des dernières actions")
+                    .size(16.0)
+                    .strong(),
+            );
             if self.logs.is_empty() {
-                ui.label(RichText::new("Aucune action exécutée pour l'instant.").size(13.0).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new("Aucune action exécutée pour l'instant.")
+                        .size(13.0)
+                        .color(TEXT_MUTED),
+                );
             } else {
                 for entry in self.logs.iter().take(12) {
                     let col = if entry.ok { ACCENT_GREEN } else { ACCENT_RED };
-                    ui.label(
-                        RichText::new(format!("[{}] {}", entry.timestamp, entry.message))
-                            .size(12.5)
-                            .color(col),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("[{}] {}", entry.timestamp, entry.message))
+                                .size(12.5)
+                                .color(col),
+                        )
+                        .wrap(),
                     );
-                    ui.label(RichText::new(&entry.command).size(11.0).monospace().color(TEXT_MUTED));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&entry.command)
+                                .size(11.0)
+                                .monospace()
+                                .color(TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
                 }
             }
         });
@@ -1138,26 +1644,45 @@ impl CpupowerApp {
 
 impl eframe::App for CpupowerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_worker();
+
         let focused = ctx.input(|i| i.focused);
         let should_poll = !self.settings.pause_when_unfocused || focused;
+        let mut repaint_in: Option<Duration> = None;
 
         if should_poll && self.settings.refresh_secs > 0.0 {
             let interval = Duration::from_secs_f32(self.settings.refresh_secs);
-            if self.last_refresh.elapsed() >= interval {
-                self.refresh_all(false);
+            let idle = self.pending_ops == 0 && !self.snapshot_in_flight;
+            if idle && self.last_refresh.elapsed() >= interval {
+                self.request_snapshot(false);
             }
-            ctx.request_repaint_after(interval);
+            repaint_in = Some(interval);
         }
 
         if should_poll && self.idle_monitor_active && self.tab == Tab::Idle {
-            if self.last_monitor_sample.elapsed() >= Duration::from_secs(2) {
-                self.run_monitor_sample();
+            if !self.monitor_in_flight && self.last_monitor_sample.elapsed() >= MONITOR_INTERVAL {
+                self.request_monitor_sample();
             }
-            ctx.request_repaint_after(Duration::from_secs(2));
+            repaint_in = Some(repaint_in.map_or(MONITOR_INTERVAL, |d| d.min(MONITOR_INTERVAL)));
+        }
+
+        if self.snapshot_in_flight || self.monitor_in_flight || self.pending_ops > 0 {
+            repaint_in = Some(Duration::from_millis(100));
+        }
+        if let Some(banner) = &self.banner {
+            if banner.shown_at.elapsed() < BANNER_LIFETIME {
+                repaint_in = Some(Duration::from_millis(500));
+            } else {
+                self.banner = None;
+            }
         }
 
         egui::TopBottomPanel::top("header_panel")
-            .frame(egui::Frame::NONE.fill(BG_OLED).inner_margin(Margin::same(12)))
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_OLED)
+                    .inner_margin(Margin::same(12)),
+            )
             .show(ctx, |ui| {
                 self.render_header(ui);
             });
@@ -1166,7 +1691,7 @@ impl eframe::App for CpupowerApp {
             .frame(
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(12, 14, 19))
-                    .stroke(Stroke::new(1.0, CARD_STROKE))
+                    .stroke(Stroke::new(1.0_f32, CARD_STROKE))
                     .inner_margin(Margin::same(8)),
             )
             .show(ctx, |ui| {
@@ -1174,7 +1699,11 @@ impl eframe::App for CpupowerApp {
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG_OLED).inner_margin(Margin::symmetric(12, 6)))
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_OLED)
+                    .inner_margin(Margin::symmetric(12, 6)),
+            )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1188,5 +1717,79 @@ impl eframe::App for CpupowerApp {
                         ui.add_space(16.0);
                     });
             });
+
+        if let Some(delay) = repaint_in {
+            ctx.request_repaint_after(delay);
+        }
+    }
+}
+
+fn policy_summary(policy: &AppliedPolicy) -> String {
+    format!(
+        "{} · {}–{}",
+        policy.governor,
+        ClusterInfo::format_freq(policy.min_freq_khz),
+        ClusterInfo::format_freq(policy.max_freq_khz)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cluster() -> ClusterInfo {
+        ClusterInfo {
+            id: 0,
+            cpulist: "0-3".to_string(),
+            cpus: vec![0, 1, 2, 3],
+            label: "Cluster 0".to_string(),
+            driver: "qcom-cpufreq-hw".to_string(),
+            cur_freq_khz: Some(1_020_000),
+            min_freq_khz: 300_000,
+            max_freq_khz: 1_800_000,
+            hw_min_khz: 300_000,
+            hw_max_khz: 1_800_000,
+            available_freqs_khz: vec![300_000, 1_020_000, 1_440_000, 1_800_000],
+            governor: "schedutil".to_string(),
+            available_governors: vec!["schedutil".to_string()],
+        }
+    }
+
+    #[test]
+    fn step_freq_walks_available_steps() {
+        let c = cluster();
+        assert_eq!(CpupowerApp::step_freq(&c, 300_000, 1), 1_020_000);
+        assert_eq!(CpupowerApp::step_freq(&c, 1_020_000, -1), 300_000);
+        // Bornes respectées.
+        assert_eq!(CpupowerApp::step_freq(&c, 1_800_000, 1), 1_800_000);
+        assert_eq!(CpupowerApp::step_freq(&c, 300_000, -1), 300_000);
+    }
+
+    #[test]
+    fn step_freq_uses_a_fixed_step_without_available_list() {
+        let mut c = cluster();
+        c.available_freqs_khz.clear();
+        assert_eq!(CpupowerApp::step_freq(&c, 1_000_000, 1), 1_100_000);
+        assert_eq!(CpupowerApp::step_freq(&c, 1_000_000, -1), 900_000);
+        assert_eq!(CpupowerApp::step_freq(&c, 1_800_000, 1), 1_800_000);
+    }
+
+    #[test]
+    fn freq_pct_is_relative_to_the_hardware_range() {
+        let c = cluster();
+        assert_eq!(CpupowerApp::freq_pct(&c, 300_000), 0);
+        assert_eq!(CpupowerApp::freq_pct(&c, 1_800_000), 100);
+        assert_eq!(CpupowerApp::freq_pct(&c, 1_050_000), 50);
+        // Hors plage -> borné.
+        assert_eq!(CpupowerApp::freq_pct(&c, 10_000), 0);
+        assert_eq!(CpupowerApp::freq_pct(&c, 9_999_999), 100);
+    }
+
+    #[test]
+    fn duplicate_profile_names_are_detected() {
+        let list = builtin_profiles();
+        assert!(CpupowerApp::profile_name_exists(&list, "Éco"));
+        assert!(CpupowerApp::profile_name_exists(&list, "éco"));
+        assert!(!CpupowerApp::profile_name_exists(&list, "Nuit"));
     }
 }
