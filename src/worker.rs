@@ -5,7 +5,7 @@
 //! pendant les lectures périodiques ni pendant une authentification Polkit.
 
 use crate::backend::{CpuBackend, CpucmdBackend, MockBackend};
-use crate::model::{ClusterInfo, IdleMonitorSample, IdleState};
+use crate::model::{AppliedPolicy, ClusterInfo, IdleMonitorSample, IdleState};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -55,6 +55,8 @@ pub enum Response {
     Applied {
         cpulist: String,
         result: Result<String, String>,
+        /// Politique relue dans sysfs juste après l'écriture.
+        applied: Option<AppliedPolicy>,
     },
     IdleSet {
         cpulist: String,
@@ -100,10 +102,20 @@ fn handle(backend: &dyn CpuBackend, request: Request) -> Option<Response> {
             governor,
             min_khz,
             max_khz,
-        } => Some(Response::Applied {
-            result: backend.apply_cluster_policy(&cpulist, &governor, min_khz, max_khz),
-            cpulist,
-        }),
+        } => {
+            let result = backend.apply_cluster_policy(&cpulist, &governor, min_khz, max_khz);
+            // Relit ce que le noyau a réellement retenu : un arrondi ou un refus de la
+            // part du pilote/HAL ne doit pas se traduire par un curseur qui « revient ».
+            let applied = result
+                .is_ok()
+                .then(|| backend.read_policy(&cpulist))
+                .flatten();
+            Some(Response::Applied {
+                result,
+                cpulist,
+                applied,
+            })
+        }
         Request::SetIdleState {
             cpulist,
             index,
@@ -226,6 +238,84 @@ mod tests {
             std::thread::sleep(Duration::from_millis(400));
             Ok("ok".to_string())
         }
+    }
+
+    /// Backend qui accepte l'écriture mais retient une autre fréquence, comme un
+    /// pilote qui arrondit 1 250 000 kHz au palier 1 190 400 kHz.
+    struct RoundingBackend;
+
+    impl CpuBackend for RoundingBackend {
+        fn read_clusters(&self) -> Result<Vec<ClusterInfo>, String> {
+            Ok(Vec::new())
+        }
+        fn apply_cluster_policy(
+            &self,
+            _cpulist: &str,
+            _governor: &str,
+            _min_khz: u64,
+            _max_khz: u64,
+        ) -> Result<String, String> {
+            Ok("pkexec cpupower frequency-set".to_string())
+        }
+        fn read_policy(&self, _cpulist: &str) -> Option<AppliedPolicy> {
+            Some(AppliedPolicy {
+                governor: "schedutil".to_string(),
+                min_freq_khz: 300_000,
+                max_freq_khz: 1_190_400,
+            })
+        }
+        fn read_idle_states(&self, _cpu: usize) -> Result<Vec<crate::model::IdleState>, String> {
+            Ok(Vec::new())
+        }
+        fn set_idle_state(
+            &self,
+            _cpulist: &str,
+            _state_index: usize,
+            _enable: bool,
+        ) -> Result<String, String> {
+            Ok("ok".to_string())
+        }
+        fn sample_idle_monitor(&self) -> Result<Vec<crate::model::IdleMonitorSample>, String> {
+            Ok(Vec::new())
+        }
+        fn read_soc_temp_c(&self) -> Option<f32> {
+            None
+        }
+        fn is_service_enabled(&self) -> Option<bool> {
+            None
+        }
+        fn write_systemd_config(&self, _content: &str, _enable: bool) -> Result<String, String> {
+            Ok("ok".to_string())
+        }
+    }
+
+    #[test]
+    fn apply_response_carries_the_policy_the_kernel_kept() {
+        let worker = BackendWorker::spawn_with(Box::new(RoundingBackend));
+        assert!(worker.send(Request::ApplyPolicy {
+            cpulist: "0-3".to_string(),
+            governor: "schedutil".to_string(),
+            min_khz: 300_000,
+            max_khz: 1_250_000,
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(Response::Applied { applied, .. }) = worker.try_recv() {
+                let applied = applied.expect("politique relue");
+                assert_eq!(applied.max_freq_khz, 1_190_400);
+                let diff = applied
+                    .describe_mismatch("schedutil", 300_000, 1_250_000)
+                    .expect("l'écart doit être signalé, plus de retour silencieux");
+                assert!(
+                    diff.contains("1.19 GHz") && diff.contains("1.25 GHz"),
+                    "{diff}"
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("aucune réponse Applied reçue");
     }
 
     fn wait_for_snapshot(worker: &BackendWorker, timeout: Duration) -> Snapshot {

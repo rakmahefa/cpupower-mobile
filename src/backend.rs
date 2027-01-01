@@ -1,4 +1,4 @@
-use crate::model::{ClusterInfo, IdleMonitorSample, IdleState};
+use crate::model::{AppliedPolicy, ClusterInfo, IdleMonitorSample, IdleState};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -28,10 +28,18 @@ pub trait CpuBackend: Send {
     ) -> Result<String, String>;
     fn sample_idle_monitor(&self) -> Result<Vec<IdleMonitorSample>, String>;
 
+    /// Relit la politique réellement appliquée (utilisée pour vérifier une écriture).
+    fn read_policy(&self, _cpulist: &str) -> Option<AppliedPolicy> {
+        None
+    }
+
     fn read_soc_temp_c(&self) -> Option<f32>;
     fn is_service_enabled(&self) -> Option<bool>;
     fn write_systemd_config(&self, content: &str, enable: bool) -> Result<String, String>;
 }
+
+/// Racine sysfs des politiques cpufreq.
+const SYSFS_CPU: &str = "/sys/devices/system/cpu";
 
 /// Backend réel utilisant `cpupower-7.4-1` avec `LC_ALL=C` et `pkexec` (Polkit).
 pub struct CpucmdBackend;
@@ -177,8 +185,11 @@ impl CpucmdBackend {
 
     /// Lit `scaling_available_frequencies` depuis sysfs en complément si `cpupower` n'affiche pas les paliers.
     fn read_sysfs_freqs(cpu: usize) -> Vec<u64> {
-        let path =
-            format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_available_frequencies");
+        Self::read_sysfs_freqs_from(Path::new(SYSFS_CPU), cpu)
+    }
+
+    fn read_sysfs_freqs_from(root: &Path, cpu: usize) -> Vec<u64> {
+        let path = root.join(format!("cpu{cpu}/cpufreq/scaling_available_frequencies"));
         let Ok(content) = fs::read_to_string(path) else {
             return Vec::new();
         };
@@ -621,7 +632,10 @@ impl CpucmdBackend {
 impl CpuBackend for CpucmdBackend {
     fn read_clusters(&self) -> Result<Vec<ClusterInfo>, String> {
         let out = Self::run_read(&["-c", "all", "frequency-info"])?;
-        let clusters = Self::parse_frequency_info(&out);
+        let mut clusters = Self::parse_frequency_info(&out);
+        // `frequency-info` arrondit l'affichage (« 1.20 GHz ») ; sysfs donne les kHz
+        // exacts, sans quoi l'écriture est arrondie par le noyau et la valeur « revient ».
+        Self::enrich_from_sysfs(&mut clusters, Path::new(SYSFS_CPU));
         if clusters.is_empty() {
             return Err("Aucun cluster cpufreq détecté dans la sortie de cpupower.".to_string());
         }
@@ -640,22 +654,9 @@ impl CpuBackend for CpucmdBackend {
                 "La fréquence min doit être inférieure ou égale à la fréquence max.".to_string(),
             );
         }
-        let d_arg = format!("{min_khz}kHz");
-        let u_arg = format!("{max_khz}kHz");
-        Self::run_pkexec(
-            "cpupower",
-            &[
-                "-c",
-                cpulist,
-                "frequency-set",
-                "-g",
-                governor,
-                "-d",
-                &d_arg,
-                "-u",
-                &u_arg,
-            ],
-        )
+        let args = Self::frequency_set_args(cpulist, governor, min_khz, max_khz);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        Self::run_pkexec("cpupower", &refs)
     }
 
     fn read_idle_states(&self, cpu: usize) -> Result<Vec<IdleState>, String> {
@@ -681,6 +682,10 @@ impl CpuBackend for CpucmdBackend {
         Ok(Self::parse_idle_monitor(&out))
     }
 
+    fn read_policy(&self, cpulist: &str) -> Option<AppliedPolicy> {
+        Self::read_policy_from(Path::new(SYSFS_CPU), cpulist)
+    }
+
     fn read_soc_temp_c(&self) -> Option<f32> {
         Self::soc_temp_from(Path::new("/sys/class/thermal"))
     }
@@ -694,6 +699,46 @@ impl CpuBackend for CpucmdBackend {
     }
 
     fn write_systemd_config(&self, content: &str, enable: bool) -> Result<String, String> {
+        self.write_conf(content, enable)
+    }
+}
+
+impl CpucmdBackend {
+    /// Relit `scaling_*` du premier CPU du cluster (chemin sysfs injectable en test).
+    fn read_policy_from(root: &Path, cpulist: &str) -> Option<AppliedPolicy> {
+        let cpu = Self::parse_cpu_list(cpulist).first().copied()?;
+        let base = root.join(format!("cpu{cpu}/cpufreq"));
+        Some(AppliedPolicy {
+            governor: Self::read_sysfs_string(&base.join("scaling_governor"))?,
+            min_freq_khz: Self::read_sysfs_u64(&base.join("scaling_min_freq"))?,
+            max_freq_khz: Self::read_sysfs_u64(&base.join("scaling_max_freq"))?,
+        })
+    }
+}
+
+impl CpucmdBackend {
+    /// Arguments de `cpupower frequency-set` (séparés pour être testables).
+    fn frequency_set_args(
+        cpulist: &str,
+        governor: &str,
+        min_khz: u64,
+        max_khz: u64,
+    ) -> Vec<String> {
+        vec![
+            "-c".to_string(),
+            cpulist.to_string(),
+            "frequency-set".to_string(),
+            "-g".to_string(),
+            governor.to_string(),
+            "-d".to_string(),
+            format!("{min_khz}kHz"),
+            "-u".to_string(),
+            format!("{max_khz}kHz"),
+        ]
+    }
+
+    /// Installe la configuration cpupower puis active/désactive le service.
+    fn write_conf(&self, content: &str, enable: bool) -> Result<String, String> {
         // NamedTempFile uses exclusive creation and restrictive permissions. Avoid a
         // predictable /tmp pathname (and never interpolate paths into a root shell).
         let mut temporary = tempfile::Builder::new()
@@ -731,10 +776,51 @@ impl CpuBackend for CpucmdBackend {
             "install cpupower-service.conf && {systemctl_result}"
         ))
     }
-}
 
-impl CpucmdBackend {
-    /// Température CPU la plus haute, en ne considérant que les zones CPU.
+    fn read_sysfs_u64(path: &Path) -> Option<u64> {
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    fn read_sysfs_string(path: &Path) -> Option<String> {
+        let value = fs::read_to_string(path).ok()?.trim().to_string();
+        (!value.is_empty()).then_some(value)
+    }
+
+    /// Remplace les valeurs déduites du texte de `cpupower frequency-info` par les
+    /// valeurs exactes de sysfs.
+    ///
+    /// `frequency-info` affiche les fréquences arrondies (« 1.20 GHz »), ce qui donne
+    /// 1 200 000 kHz là où l'OPP du noyau vaut 1 190 400 kHz : l'écriture était alors
+    /// arrondie par le noyau et le curseur revenait sur une autre valeur. Les fichiers
+    /// sysfs donnent les kHz exacts.
+    pub fn enrich_from_sysfs(clusters: &mut [ClusterInfo], root: &Path) {
+        for cluster in clusters.iter_mut() {
+            let base = root.join(format!("cpu{}/cpufreq", cluster.id));
+            if let Some(min) = Self::read_sysfs_u64(&base.join("cpuinfo_min_freq")) {
+                cluster.hw_min_khz = min;
+            }
+            if let Some(max) = Self::read_sysfs_u64(&base.join("cpuinfo_max_freq")) {
+                cluster.hw_max_khz = max;
+            }
+            if let Some(min) = Self::read_sysfs_u64(&base.join("scaling_min_freq")) {
+                cluster.min_freq_khz = min;
+            }
+            if let Some(max) = Self::read_sysfs_u64(&base.join("scaling_max_freq")) {
+                cluster.max_freq_khz = max;
+            }
+            if let Some(gov) = Self::read_sysfs_string(&base.join("scaling_governor")) {
+                cluster.governor = gov;
+            }
+            let steps = Self::read_sysfs_freqs_from(root, cluster.id);
+            if !steps.is_empty() {
+                cluster.available_freqs_khz = steps;
+            }
+            if cluster.hw_max_khz < cluster.hw_min_khz {
+                cluster.hw_max_khz = cluster.hw_min_khz;
+            }
+        }
+    }
+
     fn soc_temp_from(root: &Path) -> Option<f32> {
         let entries = fs::read_dir(root).ok()?;
         let mut max_temp: Option<f32> = None;
@@ -947,6 +1033,19 @@ impl MockBackend {
 impl CpuBackend for MockBackend {
     fn read_clusters(&self) -> Result<Vec<ClusterInfo>, String> {
         Ok(self.state.borrow().0.clone())
+    }
+
+    fn read_policy(&self, cpulist: &str) -> Option<AppliedPolicy> {
+        let state = self.state.borrow();
+        state
+            .0
+            .iter()
+            .find(|c| c.cpulist == cpulist)
+            .map(|c| AppliedPolicy {
+                governor: c.governor.clone(),
+                min_freq_khz: c.min_freq_khz,
+                max_freq_khz: c.max_freq_khz,
+            })
     }
 
     fn apply_cluster_policy(
@@ -1167,6 +1266,148 @@ Duration: 345000
             "une lecture matérielle impossible ne doit pas devenir la fréquence min"
         );
         assert_eq!(clusters[1].format_cur_freq(), "N/D");
+    }
+
+    /// Arborescence sysfs d'un OnePlus 8 (cluster 0-3) : OPP exacts du noyau.
+    fn write_phone_sysfs(root: &Path, cpu: usize, freqs: &[u64], min: u64, max: u64) {
+        let base = root.join(format!("cpu{cpu}/cpufreq"));
+        fs::create_dir_all(&base).expect("cpufreq dir");
+        fs::write(base.join("cpuinfo_min_freq"), format!("{min}\n")).expect("write");
+        fs::write(base.join("cpuinfo_max_freq"), format!("{max}\n")).expect("write");
+        fs::write(base.join("scaling_min_freq"), "300000\n").expect("write");
+        fs::write(base.join("scaling_max_freq"), format!("{max}\n")).expect("write");
+        fs::write(base.join("scaling_governor"), "schedutil\n").expect("write");
+        let list: Vec<String> = freqs.iter().map(|f| f.to_string()).collect();
+        fs::write(
+            base.join("scaling_available_frequencies"),
+            format!("{}\n", list.join(" ")),
+        )
+        .expect("write");
+    }
+
+    #[test]
+    fn displayed_ghz_steps_are_rounded_and_must_be_replaced_by_sysfs() {
+        // Ce que l'app déduisait de « available frequency steps: … 1.20 GHz … ».
+        let mut clusters = CpucmdBackend::parse_frequency_info(SM8250_FREQ_INFO);
+        let rounded: Vec<u64> = clusters[0]
+            .available_freqs_khz
+            .iter()
+            .copied()
+            .filter(|f| *f > 1_000_000)
+            .collect();
+        assert!(
+            rounded.contains(&1_200_000),
+            "la sortie cpupower est arrondie : {rounded:?}"
+        );
+        assert!(
+            !rounded.contains(&1_190_400),
+            "l'OPP exact n'est pas visible dans le texte de cpupower"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_phone_sysfs(
+            dir.path(),
+            0,
+            &[
+                300_000, 403_200, 518_400, 614_400, 787_200, 864_000, 1_017_600, 1_075_200,
+                1_190_400, 1_324_800, 1_440_000, 1_516_800, 1_612_800, 1_708_800, 1_804_800,
+            ],
+            300_000,
+            1_804_800,
+        );
+        CpucmdBackend::enrich_from_sysfs(&mut clusters, dir.path());
+
+        assert_eq!(clusters[0].available_freqs_khz[8], 1_190_400);
+        assert!(
+            !clusters[0].available_freqs_khz.contains(&1_200_000),
+            "les paliers arrondis doivent disparaître : {:?}",
+            clusters[0].available_freqs_khz
+        );
+        // 1,25 GHz demandé -> 1,19 GHz réel : c'est cet arrondi qui « remettait » le curseur.
+        assert_eq!(clusters[0].snap_freq(1_250_000), 1_190_400);
+        // Les limites exactes permettent enfin d'atteindre le vrai maximum.
+        assert_eq!(clusters[0].hw_max_khz, 1_804_800);
+        assert_eq!(clusters[0].snap_freq(1_800_000), 1_804_800);
+    }
+
+    #[test]
+    fn apply_above_1ghz_targets_the_exact_kernel_step() {
+        let mut clusters = CpucmdBackend::parse_frequency_info(SM8250_FREQ_INFO);
+        // Avant correctif : le palier arrondi de cpupower était envoyé tel quel.
+        let before = CpucmdBackend::frequency_set_args(
+            &clusters[0].cpulist,
+            "powersave",
+            clusters[0].snap_freq(300_000),
+            clusters[0].snap_freq(1_250_000),
+        );
+        assert_eq!(before[8], "1200000kHz");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_phone_sysfs(
+            dir.path(),
+            0,
+            &[
+                300_000, 403_200, 518_400, 614_400, 787_200, 864_000, 1_017_600, 1_075_200,
+                1_190_400, 1_324_800, 1_440_000, 1_516_800, 1_612_800, 1_708_800, 1_804_800,
+            ],
+            300_000,
+            1_804_800,
+        );
+        CpucmdBackend::enrich_from_sysfs(&mut clusters, dir.path());
+        let after = CpucmdBackend::frequency_set_args(
+            &clusters[0].cpulist,
+            "powersave",
+            clusters[0].snap_freq(300_000),
+            clusters[0].snap_freq(1_250_000),
+        );
+        // Après correctif : l'OPP exact du noyau, donc aucune réécriture par le pilote.
+        assert_eq!(
+            after.join(" "),
+            "-c 0-3 frequency-set -g powersave -d 300000kHz -u 1190400kHz"
+        );
+    }
+
+    #[test]
+    fn enrich_from_sysfs_keeps_parsed_values_when_files_are_absent() {
+        let mut clusters = CpucmdBackend::parse_frequency_info(SM8250_FREQ_INFO);
+        let before = clusters[0].clone();
+        let dir = tempfile::tempdir().expect("tempdir");
+        CpucmdBackend::enrich_from_sysfs(&mut clusters, dir.path());
+        assert_eq!(clusters[0].hw_min_khz, before.hw_min_khz);
+        assert_eq!(clusters[0].hw_max_khz, before.hw_max_khz);
+        assert_eq!(clusters[0].available_freqs_khz, before.available_freqs_khz);
+    }
+
+    #[test]
+    fn read_policy_reflects_what_the_kernel_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_phone_sysfs(
+            dir.path(),
+            0,
+            &[300_000, 1_190_400, 1_804_800],
+            300_000,
+            1_804_800,
+        );
+        let base = dir.path().join("cpu0/cpufreq");
+        fs::write(base.join("scaling_max_freq"), "1190400\n").expect("write");
+
+        let root = dir.path().to_path_buf();
+        let policy = CpucmdBackend::read_policy_from(&root, "0-3").expect("politique lue");
+        assert_eq!(policy.governor, "schedutil");
+        assert_eq!(policy.min_freq_khz, 300_000);
+        assert_eq!(policy.max_freq_khz, 1_190_400);
+
+        // Le noyau a arrondi 1,25 GHz à 1,19 GHz : l'écart doit être explicite.
+        let diff = policy
+            .describe_mismatch("schedutil", 300_000, 1_250_000)
+            .expect("écart détecté");
+        assert!(
+            diff.contains("1.19 GHz") && diff.contains("1.25 GHz"),
+            "{diff}"
+        );
+        assert!(policy
+            .describe_mismatch("schedutil", 300_000, 1_190_400)
+            .is_none());
     }
 
     #[test]

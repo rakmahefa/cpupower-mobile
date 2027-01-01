@@ -73,14 +73,25 @@ impl ClusterInfo {
 
     /// Aligne une fréquence en kHz sur le palier matériel disponible le plus proche.
     pub fn snap_freq(&self, target_khz: u64) -> u64 {
+        let in_hw_range = |freq: u64| {
+            if self.hw_max_khz > self.hw_min_khz {
+                freq.clamp(self.hw_min_khz, self.hw_max_khz)
+            } else {
+                freq
+            }
+        };
+        let target = in_hw_range(target_khz);
         if self.available_freqs_khz.is_empty() {
-            return target_khz.clamp(self.hw_min_khz, self.hw_max_khz);
+            return target;
         }
-        *self
+        let nearest = self
             .available_freqs_khz
             .iter()
-            .min_by_key(|&&f| f.abs_diff(target_khz))
-            .unwrap_or(&target_khz)
+            .copied()
+            .min_by_key(|f| f.abs_diff(target))
+            .unwrap_or(target);
+        // Un palier hors limites matérielles ne doit jamais être envoyé au noyau.
+        in_hw_range(nearest)
     }
 }
 
@@ -144,6 +155,46 @@ pub struct Profile {
     /// Réglages exacts par cpulist (ex: "0-3", "4-6", "7").
     #[serde(default)]
     pub clusters: BTreeMap<String, ClusterProfile>,
+}
+
+/// Politique réellement appliquée par le noyau, relue après une modification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedPolicy {
+    pub governor: String,
+    pub min_freq_khz: u64,
+    pub max_freq_khz: u64,
+}
+
+impl AppliedPolicy {
+    /// Décrit l'écart entre la demande et ce que le noyau a réellement retenu.
+    pub fn describe_mismatch(&self, governor: &str, min_khz: u64, max_khz: u64) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.governor != governor {
+            parts.push(format!(
+                "governor « {} » au lieu de « {governor} »",
+                self.governor
+            ));
+        }
+        if self.max_freq_khz != max_khz {
+            parts.push(format!(
+                "max {} au lieu de {}",
+                ClusterInfo::format_freq(self.max_freq_khz),
+                ClusterInfo::format_freq(max_khz)
+            ));
+        }
+        if self.min_freq_khz != min_khz {
+            parts.push(format!(
+                "min {} au lieu de {}",
+                ClusterInfo::format_freq(self.min_freq_khz),
+                ClusterInfo::format_freq(min_khz)
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
+    }
 }
 
 /// Préférences globales persistées localement.
@@ -225,6 +276,20 @@ mod tests {
         assert!((cluster(Some(1_050_000)).cur_ratio() - 0.5).abs() < 0.01);
         assert_eq!(cluster(Some(10_000)).cur_ratio(), 0.0);
         assert_eq!(cluster(Some(99_000_000)).cur_ratio(), 1.0);
+    }
+
+    #[test]
+    fn snap_freq_never_returns_a_step_outside_hardware_limits() {
+        let mut c = cluster(Some(1_020_000));
+        // Palier listé au-dessus du maximum matériel (arrondi de cpupower) : il ne doit
+        // jamais être envoyé, sinon le noyau le ramène et le curseur « revient ».
+        c.hw_max_khz = 1_500_000;
+        c.available_freqs_khz = vec![300_000, 1_020_000, 1_800_000];
+        assert_eq!(c.snap_freq(1_800_000), 1_500_000);
+        assert_eq!(c.snap_freq(5_000_000), 1_500_000);
+        // Sous le minimum matériel, la fenêtre l'emporte sur le palier le plus proche.
+        c.hw_min_khz = 600_000;
+        assert_eq!(c.snap_freq(0), 600_000);
     }
 
     #[test]

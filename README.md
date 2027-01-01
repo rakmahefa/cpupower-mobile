@@ -42,6 +42,23 @@ Les commandes de modification sont lancées avec des arguments séparés, sans s
 - La désinstallation ne désactive pas `cpupower.service`, ne restaure pas arbitrairement les fréquences et ne supprime pas `/etc/default/cpupower-service.conf`. Cet état système peut être partagé avec une configuration cpupower indépendante de l'application.
 - Les profils et préférences utilisateur sont conservés dans `~/.config/cpupower-mobile/config.toml` après désinstallation.
 
+## Fréquences exactes et vérification après écriture
+
+`cpupower frequency-info` **arrondit** ce qu'il affiche : un palier réel de 1 190 400 kHz y apparaît comme « 1.20 GHz ». Déduire les fréquences de ce texte faisait donc envoyer 1 200 000 kHz au noyau, qui arrondissait à son tour vers 1 190 400 kHz : la valeur relue n'était plus celle demandée et le curseur « revenait » sur une autre fréquence.
+
+Les paliers et les limites sont donc lus dans sysfs, qui donne les kHz exacts :
+
+| Fichier | Usage |
+|---|---|
+| `scaling_available_frequencies` | paliers proposés par le curseur |
+| `cpuinfo_min_freq` / `cpuinfo_max_freq` | bornes du curseur |
+| `scaling_min_freq` / `scaling_max_freq` | politique courante |
+| `scaling_governor` | governor courant |
+
+`cpupower frequency-info` reste la source de repli (et la seule source pour la liste des governors et pour la détection des clusters).
+
+Après chaque écriture, l'application relit `scaling_*` et compare avec la demande. Un écart — arrondi du pilote, refus d'un HAL, limite imposée par le noyau — est affiché explicitement dans le journal et la bannière (« le noyau a retenu powersave · 300 MHz–1.19 GHz — max 1.19 GHz au lieu de 1.25 GHz ») au lieu de se traduire par un curseur qui revient en silence. Un réglage refusé conserve la valeur choisie dans l'interface, pour pouvoir réessayer.
+
 ## Persistance au démarrage : ce que `cpupower.service` sait faire
 
 `/usr/lib/systemd/scripts/cpupower` (paquet Arch `cpupower`) lit `GOVERNOR`, `MIN_FREQ` et `MAX_FREQ` puis lance **une seule** commande `cpupower frequency-set`, sans `-c`. Une seule paire min/max est donc applicable à toutes les policies.
@@ -52,7 +69,7 @@ Pour une persistance réellement par cluster, il faudrait un script propre au pa
 
 ## Tests
 
-`cargo test` couvre les parseurs de sortie `cpupower` (sortie réelle d'un OnePlus 8 et d'un hôte sans cpufreq), la génération de la configuration systemd, le chargement tolérant des fichiers TOML, l'écriture atomique, le backend simulé et le thread de fond (dont un test qui vérifie qu'aucune requête ne bloque l'appelant).
+`cargo test` couvre les parseurs de sortie `cpupower` (sortie réelle d'un OnePlus 8 et d'un hôte sans cpufreq), la relecture exacte des fréquences dans sysfs (un palier arrondi « 1.20 GHz » doit être remplacé par 1 190 400 kHz), la vérification de la politique réellement appliquée, la génération de la configuration systemd, le chargement tolérant des fichiers TOML, l'écriture atomique, le backend simulé et le thread de fond (dont un test qui vérifie qu'aucune requête ne bloque l'appelant).
 
 ## CI et artefacts
 

@@ -1,7 +1,7 @@
 use crate::backend::CpuLoadReader;
 use crate::model::{
-    AppSettings, ClusterDraft, ClusterInfo, ClusterProfile, IdleMonitorSample, IdleState, LogEntry,
-    Profile, SystemStats, Tab,
+    AppSettings, AppliedPolicy, ClusterDraft, ClusterInfo, ClusterProfile, IdleMonitorSample,
+    IdleState, LogEntry, Profile, SystemStats, Tab,
 };
 use crate::profiles::{
     build_cpupower_service_conf, builtin_profiles, load_config, resolve_profile_for_cluster,
@@ -9,7 +9,7 @@ use crate::profiles::{
 };
 use crate::worker::{BackendWorker, Request, Response};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Palette sombre OLED pensée pour l'AMOLED du OnePlus 8
@@ -72,6 +72,11 @@ pub struct CpupowerApp {
     snapshot_in_flight: bool,
     snapshot_sync_drafts: bool,
     pending_ops: usize,
+    /// Paramètres envoyés par cluster, pour comparer avec ce que le noyau retient.
+    pending_requests: BTreeMap<String, (String, u64, u64)>,
+    /// Clusters dont le brouillon doit survivre au rafraîchissement suivant
+    /// (une écriture refusée ne doit pas effacer la valeur choisie par l'utilisateur).
+    keep_drafts: BTreeSet<String>,
     logs: Vec<LogEntry>,
     banner: Option<Banner>,
     backend_error: Option<String>,
@@ -117,6 +122,8 @@ impl CpupowerApp {
             snapshot_in_flight: false,
             snapshot_sync_drafts: true,
             pending_ops: 0,
+            pending_requests: BTreeMap::new(),
+            keep_drafts: BTreeSet::new(),
             logs: Vec::new(),
             banner: None,
             backend_error: None,
@@ -230,6 +237,7 @@ impl CpupowerApp {
     }
 
     fn set_mock_backend(&mut self, mock: bool) {
+        self.keep_drafts.clear();
         self.settings.use_mock_backend = mock;
         self.worker.send(Request::SetMock(mock));
         self.persist_config();
@@ -240,17 +248,55 @@ impl CpupowerApp {
         while let Some(response) = self.worker.try_recv() {
             match response {
                 Response::Snapshot(snapshot) => self.apply_snapshot(*snapshot),
-                Response::Applied { cpulist, result } => {
+                Response::Applied {
+                    cpulist,
+                    result,
+                    applied,
+                } => {
                     self.pending_ops = self.pending_ops.saturating_sub(1);
                     match result {
                         Ok(cmd) => {
-                            self.push_log(cmd, true, format!("Réglage appliqué sur CPU {cpulist}."))
+                            self.keep_drafts.remove(&cpulist);
+                            let requested = self.pending_requests.remove(&cpulist);
+                            match (requested, applied) {
+                                (Some((gov, min_khz, max_khz)), Some(policy)) => {
+                                    match policy.describe_mismatch(&gov, min_khz, max_khz) {
+                                        // Écart réel : le noyau a arrondi ou refusé.
+                                        Some(diff) => self.push_log(
+                                            cmd,
+                                            false,
+                                            format!(
+                                                "CPU {cpulist} : le noyau a retenu {} — {diff}.",
+                                                policy_summary(&policy)
+                                            ),
+                                        ),
+                                        None => self.push_log(
+                                            cmd,
+                                            true,
+                                            format!(
+                                                "Réglage appliqué sur CPU {cpulist} : {}.",
+                                                policy_summary(&policy)
+                                            ),
+                                        ),
+                                    }
+                                }
+                                _ => self.push_log(
+                                    cmd,
+                                    true,
+                                    format!("Réglage appliqué sur CPU {cpulist}."),
+                                ),
+                            }
                         }
-                        Err(err) => self.push_log(
-                            format!("cpupower -c {cpulist} frequency-set"),
-                            false,
-                            err,
-                        ),
+                        Err(err) => {
+                            // On garde la valeur choisie : l'utilisateur peut réessayer.
+                            self.keep_drafts.insert(cpulist.clone());
+                            self.pending_requests.remove(&cpulist);
+                            self.push_log(
+                                format!("cpupower -c {cpulist} frequency-set"),
+                                false,
+                                err,
+                            );
+                        }
                     }
                     self.finish_pending_ops();
                 }
@@ -369,10 +415,18 @@ impl CpupowerApp {
             let resolved = resolve_profile_for_cluster(profile, c);
             if self.worker.send(Request::ApplyPolicy {
                 cpulist: c.cpulist.clone(),
-                governor: resolved.governor,
+                governor: resolved.governor.clone(),
                 min_khz: resolved.min_freq_khz,
                 max_khz: resolved.max_freq_khz,
             }) {
+                self.pending_requests.insert(
+                    c.cpulist.clone(),
+                    (
+                        resolved.governor,
+                        resolved.min_freq_khz,
+                        resolved.max_freq_khz,
+                    ),
+                );
                 self.pending_ops += 1;
                 sent += 1;
             }
@@ -416,10 +470,12 @@ impl CpupowerApp {
             };
             if self.worker.send(Request::ApplyPolicy {
                 cpulist: t.cpulist.clone(),
-                governor: gov,
+                governor: gov.clone(),
                 min_khz: min_f,
                 max_khz: max_f,
             }) {
+                self.pending_requests
+                    .insert(t.cpulist.clone(), (gov, min_f, max_f));
                 self.pending_ops += 1;
                 sent += 1;
             }
@@ -489,7 +545,8 @@ impl CpupowerApp {
                 let refresh_btn = egui::Button::new(RichText::new("↻").size(18.0))
                     .min_size(Vec2::new(44.0, 44.0));
                 if ui.add(refresh_btn).clicked() {
-                    self.request_snapshot(false);
+                    self.keep_drafts.clear();
+                    self.request_snapshot(true);
                 }
                 if self.pending_ops > 0 || self.snapshot_in_flight {
                     ui.add(egui::Spinner::new().size(16.0));
@@ -1665,6 +1722,15 @@ impl eframe::App for CpupowerApp {
             ctx.request_repaint_after(delay);
         }
     }
+}
+
+fn policy_summary(policy: &AppliedPolicy) -> String {
+    format!(
+        "{} · {}–{}",
+        policy.governor,
+        ClusterInfo::format_freq(policy.min_freq_khz),
+        ClusterInfo::format_freq(policy.max_freq_khz)
+    )
 }
 
 #[cfg(test)]
