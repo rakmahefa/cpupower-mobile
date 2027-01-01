@@ -2,10 +2,14 @@ use crate::model::{ClusterInfo, IdleMonitorSample, IdleState};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process::Command;
 
 /// Interface abstraite pour piloter `cpupower` (réel via CLI/pkexec ou simulé).
-pub trait CpuBackend {
+///
+/// `Send` est requis : le backend vit dans le thread de travail (voir `worker`),
+/// jamais dans le thread d'interface.
+pub trait CpuBackend: Send {
     fn read_clusters(&self) -> Result<Vec<ClusterInfo>, String>;
     fn apply_cluster_policy(
         &self,
@@ -16,7 +20,12 @@ pub trait CpuBackend {
     ) -> Result<String, String>;
 
     fn read_idle_states(&self, cpu: usize) -> Result<Vec<IdleState>, String>;
-    fn set_idle_state(&self, cpulist: &str, state_index: usize, enable: bool) -> Result<String, String>;
+    fn set_idle_state(
+        &self,
+        cpulist: &str,
+        state_index: usize,
+        enable: bool,
+    ) -> Result<String, String>;
     fn sample_idle_monitor(&self) -> Result<Vec<IdleMonitorSample>, String>;
 
     fn read_soc_temp_c(&self) -> Option<f32>;
@@ -60,7 +69,10 @@ impl CpucmdBackend {
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let msg = if stderr.is_empty() {
-                format!("Échec (code {:?}) : autorisation refusée ou erreur cpupower.", out.status.code())
+                format!(
+                    "Échec (code {:?}) : autorisation refusée ou erreur cpupower.",
+                    out.status.code()
+                )
             } else {
                 stderr
             };
@@ -165,7 +177,8 @@ impl CpucmdBackend {
 
     /// Lit `scaling_available_frequencies` depuis sysfs en complément si `cpupower` n'affiche pas les paliers.
     fn read_sysfs_freqs(cpu: usize) -> Vec<u64> {
-        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_available_frequencies");
+        let path =
+            format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_available_frequencies");
         let Ok(content) = fs::read_to_string(path) else {
             return Vec::new();
         };
@@ -179,6 +192,9 @@ impl CpucmdBackend {
     }
 
     /// Parse la sortie de `cpupower -c all frequency-info` et regroupe par cluster.
+    ///
+    /// Les CPU sans cpufreq (hors ligne, ou `no or unknown cpufreq driver is active`)
+    /// sont ignorés : aucune valeur n'est inventée pour eux.
     pub fn parse_frequency_info(output: &str) -> Vec<ClusterInfo> {
         struct RawCpu {
             id: usize,
@@ -188,10 +204,11 @@ impl CpucmdBackend {
             hw_max: u64,
             pol_min: u64,
             pol_max: u64,
-            cur_khz: u64,
-            governor: String,
+            cur_khz: Option<u64>,
+            governor: Option<String>,
             avail_govs: Vec<String>,
             avail_freqs: Vec<u64>,
+            has_cpufreq: bool,
         }
 
         let mut raw_cpus: Vec<RawCpu> = Vec::new();
@@ -207,16 +224,17 @@ impl CpucmdBackend {
                 let id = id_str.parse::<usize>().unwrap_or(0);
                 current = Some(RawCpu {
                     id,
-                    driver: "unknown".to_string(),
+                    driver: String::new(),
                     related: vec![id],
                     hw_min: 0,
                     hw_max: 0,
                     pol_min: 0,
                     pol_max: 0,
-                    cur_khz: 0,
-                    governor: "schedutil".to_string(),
+                    cur_khz: None,
+                    governor: None,
                     avail_govs: Vec::new(),
                     avail_freqs: Vec::new(),
+                    has_cpufreq: false,
                 });
                 continue;
             }
@@ -226,9 +244,14 @@ impl CpucmdBackend {
             };
 
             if let Some(val) = trimmed.strip_prefix("driver:") {
-                cpu.driver = val.trim().to_string();
+                let val = val.trim();
+                if !val.is_empty() && !Self::is_not_available(val) {
+                    cpu.driver = val.to_string();
+                    cpu.has_cpufreq = true;
+                }
             } else if trimmed.starts_with("CPUs which run at the same hardware frequency:")
-                || trimmed.starts_with("CPUs which need to have their frequency coordinated by software:")
+                || trimmed
+                    .starts_with("CPUs which need to have their frequency coordinated by software:")
             {
                 if let Some(val) = trimmed.split(':').nth(1) {
                     let parsed = Self::parse_cpu_list(val);
@@ -240,8 +263,11 @@ impl CpucmdBackend {
                 if let Some((mn, mx)) = Self::parse_freq_range(trimmed) {
                     cpu.hw_min = mn;
                     cpu.hw_max = mx;
+                    cpu.has_cpufreq = true;
                 }
-            } else if trimmed.starts_with("available frequency steps:") {
+            } else if trimmed.starts_with("available frequency steps:")
+                || trimmed.starts_with("boost frequency steps:")
+            {
                 if let Some(val) = trimmed.split(':').nth(1) {
                     let mut freqs = Vec::new();
                     for chunk in val.split(',') {
@@ -255,21 +281,29 @@ impl CpucmdBackend {
                     freqs.sort_unstable();
                     freqs.dedup();
                     if !freqs.is_empty() {
-                        cpu.avail_freqs = freqs;
+                        cpu.has_cpufreq = true;
+                        if trimmed.starts_with("available") {
+                            cpu.avail_freqs = freqs;
+                        } else {
+                            // `boost frequency steps` complète les paliers disponibles.
+                            cpu.avail_freqs.extend(freqs);
+                            cpu.avail_freqs.sort_unstable();
+                            cpu.avail_freqs.dedup();
+                        }
                     }
                 }
             } else if trimmed.starts_with("available cpufreq governors:") {
                 if let Some(val) = trimmed.split(':').nth(1) {
-                    let govs: Vec<String> = val
-                        .split_whitespace()
-                        .map(|s| s.to_string())
-                        .collect();
+                    let govs = Self::parse_governor_list(val);
                     if !govs.is_empty() {
                         cpu.avail_govs = govs;
+                        cpu.has_cpufreq = true;
                     }
                 }
             } else if trimmed.starts_with("current policy: frequency should be within") {
-                if let Some(rest) = trimmed.strip_prefix("current policy: frequency should be within") {
+                if let Some(rest) =
+                    trimmed.strip_prefix("current policy: frequency should be within")
+                {
                     let before_dot = rest.split('.').next().unwrap_or(rest);
                     let mut parts = before_dot.split(" and ");
                     if let (Some(l), Some(r)) = (parts.next(), parts.next()) {
@@ -291,16 +325,17 @@ impl CpucmdBackend {
             } else if trimmed.starts_with("The governor \"") {
                 if let Some(after_q) = trimmed.strip_prefix("The governor \"") {
                     if let Some(gov) = after_q.split('"').next() {
-                        cpu.governor = gov.to_string();
+                        if !gov.trim().is_empty() {
+                            cpu.governor = Some(gov.trim().to_string());
+                        }
                     }
                 }
             } else if trimmed.starts_with("current CPU frequency:") {
                 if let Some(after_colon) = trimmed.split(':').nth(1) {
                     let mut toks = after_colon.split_whitespace();
                     if let (Some(v), Some(u)) = (toks.next(), toks.next()) {
-                        if let Some(khz) = Self::parse_freq_to_khz(v, u) {
-                            cpu.cur_khz = khz;
-                        }
+                        // « Unable to call hardware/kernel » ne doit pas devenir une mesure.
+                        cpu.cur_khz = Self::parse_freq_to_khz(v, u);
                     }
                 }
             }
@@ -313,6 +348,9 @@ impl CpucmdBackend {
         // Déduplication par cluster (clé = cpulist normalisé)
         let mut by_cluster: BTreeMap<String, ClusterInfo> = BTreeMap::new();
         for rc in raw_cpus {
+            if !rc.has_cpufreq {
+                continue;
+            }
             let cpulist = Self::format_cpulist(&rc.related);
             if by_cluster.contains_key(&cpulist) {
                 continue;
@@ -322,10 +360,12 @@ impl CpucmdBackend {
             if avail_freqs.is_empty() {
                 avail_freqs = Self::read_sysfs_freqs(first_id);
             }
-            let hw_min = if rc.hw_min > 0 {
-                rc.hw_min
+            let Some(hw_min) = (if rc.hw_min > 0 {
+                Some(rc.hw_min)
             } else {
-                avail_freqs.first().copied().unwrap_or(300_000)
+                avail_freqs.first().copied()
+            }) else {
+                continue;
             };
             let hw_max = if rc.hw_max > 0 {
                 rc.hw_max
@@ -334,21 +374,11 @@ impl CpucmdBackend {
             };
             let pol_min = if rc.pol_min > 0 { rc.pol_min } else { hw_min };
             let pol_max = if rc.pol_max > 0 { rc.pol_max } else { hw_max };
-            let cur_khz = if rc.cur_khz > 0 { rc.cur_khz } else { pol_min };
-            let avail_govs = if rc.avail_govs.is_empty() {
-                vec![rc.governor.clone()]
-            } else {
-                rc.avail_govs
+            let avail_govs = match (rc.avail_govs.is_empty(), &rc.governor) {
+                (false, _) => rc.avail_govs,
+                (true, Some(gov)) => vec![gov.clone()],
+                (true, None) => Vec::new(),
             };
-
-            let cluster_idx = by_cluster.len();
-            let role_hint = match rc.related.len() {
-                4 => "Efficiency",
-                3 => "Performance",
-                1 => "Prime",
-                _ => "Cluster",
-            };
-            let label = format!("Cluster {cluster_idx} — {role_hint} (CPU {cpulist})");
 
             by_cluster.insert(
                 cpulist.clone(),
@@ -356,15 +386,19 @@ impl CpucmdBackend {
                     id: first_id,
                     cpulist,
                     cpus: rc.related,
-                    label,
-                    driver: rc.driver,
-                    cur_freq_khz: cur_khz,
+                    label: String::new(),
+                    driver: if rc.driver.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        rc.driver
+                    },
+                    cur_freq_khz: rc.cur_khz,
                     min_freq_khz: pol_min,
                     max_freq_khz: pol_max,
                     hw_min_khz: hw_min,
                     hw_max_khz: hw_max,
                     available_freqs_khz: avail_freqs,
-                    governor: rc.governor,
+                    governor: rc.governor.unwrap_or_else(|| "schedutil".to_string()),
                     available_governors: avail_govs,
                 },
             );
@@ -372,47 +406,84 @@ impl CpucmdBackend {
 
         let mut clusters: Vec<ClusterInfo> = by_cluster.into_values().collect();
         clusters.sort_by_key(|c| c.id);
-        // Renumérote proprement les labels dans l'ordre des IDs
-        for (i, c) in clusters.iter_mut().enumerate() {
-            let role_hint = match c.cpus.len() {
-                4 => "Efficiency",
-                3 => "Performance",
-                1 => "Prime",
-                _ => "Cluster",
-            };
-            c.label = format!("Cluster {i} — {role_hint} (CPU {})", c.cpulist);
-        }
+        Self::assign_cluster_labels(&mut clusters);
         clusters
     }
 
+    /// `cpupower` écrit `Not Available` quand cpufreq n'expose pas la donnée.
+    fn is_not_available(val: &str) -> bool {
+        val.trim().eq_ignore_ascii_case("not available")
+    }
+
+    /// Filtre les governors plausibles (`Not Available`, `unknown`… sont écartés).
+    fn parse_governor_list(val: &str) -> Vec<String> {
+        if Self::is_not_available(val) {
+            return Vec::new();
+        }
+        val.split_whitespace()
+            .filter(|g| {
+                !g.is_empty()
+                    && !Self::is_not_available(g)
+                    && g.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'
+                    })
+            })
+            .map(|g| g.to_string())
+            .collect()
+    }
+
+    /// Étiquette chaque cluster d'après sa plage matérielle réelle (pas d'après le
+    /// nombre de cœurs, qui ne veut rien dire sur une topologie inconnue).
+    fn assign_cluster_labels(clusters: &mut [ClusterInfo]) {
+        if clusters.is_empty() {
+            return;
+        }
+        let min_max = clusters.iter().map(|c| c.hw_max_khz).min().unwrap_or(0);
+        let max_max = clusters.iter().map(|c| c.hw_max_khz).max().unwrap_or(0);
+        let count = clusters.len();
+        for (i, c) in clusters.iter_mut().enumerate() {
+            let role = if count == 1 {
+                "Cluster"
+            } else if c.hw_max_khz == min_max {
+                "Efficiency"
+            } else if c.hw_max_khz == max_max {
+                if c.cpus.len() == 1 {
+                    "Prime"
+                } else {
+                    "Performance"
+                }
+            } else {
+                "Performance"
+            };
+            c.label = format!("Cluster {i} — {role} (CPU {})", c.cpulist);
+        }
+    }
+
     /// Parse la sortie de `cpupower -c <cpu> idle-info`.
+    ///
+    /// Format réel (voir `tools/power/cpupower/utils/cpuidle-info.c`) : chaque état
+    /// commence par une ligne `nom:` ou `nom (DISABLED) :`, sans index explicite ;
+    /// l'index est l'ordre d'apparition.
     pub fn parse_idle_info(output: &str) -> Vec<IdleState> {
         let mut states = Vec::new();
         let mut current: Option<IdleState> = None;
 
         for line in output.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("state") {
-                if let Some((idx_str, name_part)) = rest.split_once(':') {
-                    if let Ok(index) = idx_str.trim().parse::<usize>() {
-                        if let Some(prev) = current.take() {
-                            states.push(prev);
-                        }
-                        let raw_name = name_part.trim();
-                        let disabled = raw_name.contains("(disabled)");
-                        let name = raw_name.replace("(disabled)", "").trim().to_string();
-                        current = Some(IdleState {
-                            index,
-                            name,
-                            description: String::new(),
-                            latency_us: 0,
-                            disabled,
-                            time_us: 0,
-                            usage: 0,
-                        });
-                        continue;
-                    }
+            if let Some((index, name, disabled)) = Self::parse_idle_state_header(trimmed) {
+                if let Some(prev) = current.take() {
+                    states.push(prev);
                 }
+                current = Some(IdleState {
+                    index: index.unwrap_or(states.len()),
+                    name,
+                    description: String::new(),
+                    latency_us: 0,
+                    disabled,
+                    time_us: 0,
+                    usage: 0,
+                });
+                continue;
             }
 
             let Some(st) = current.as_mut() else {
@@ -427,14 +498,67 @@ impl CpucmdBackend {
                 st.usage = val.trim().parse::<u64>().unwrap_or(0);
             } else if let Some(val) = trimmed.strip_prefix("Duration:") {
                 st.time_us = val.trim().parse::<u64>().unwrap_or(0);
-            } else if trimmed.starts_with("Disabled:") {
-                st.disabled = trimmed.contains("1") || trimmed.to_ascii_lowercase().contains("true");
+            } else if let Some(val) = trimmed.strip_prefix("Disabled:") {
+                // Certaines versions ajoutent cette ligne ; le marqueur du nom prime.
+                st.disabled = matches!(val.trim(), "1" | "true" | "yes");
             }
         }
         if let Some(prev) = current.take() {
             states.push(prev);
         }
         states
+    }
+
+    /// Reconnaît une ligne d'en-tête d'état idle.
+    ///
+    /// Retourne `(index explicite éventuel, nom, désactivé)`.
+    fn parse_idle_state_header(line: &str) -> Option<(Option<usize>, String, bool)> {
+        // Variante « state<N>: nom » (sans deux-points final).
+        if let Some(rest) = line.strip_prefix("state") {
+            if let Some((idx, name)) = rest.split_once(':') {
+                if let Ok(index) = idx.trim().parse::<usize>() {
+                    let (name, disabled) = Self::strip_disabled_marker(name);
+                    if !name.is_empty() {
+                        return Some((Some(index), name, disabled));
+                    }
+                }
+            }
+        }
+
+        let rest = line.strip_suffix(':')?.trim_end();
+        let (name_part, disabled) = Self::strip_disabled_marker(rest);
+        if name_part.is_empty() {
+            return None;
+        }
+        // Les autres lignes de `idle-info` finissent aussi par « : ».
+        const KNOWN_LABELS: [&str; 6] = [
+            "flags/description",
+            "latency",
+            "usage",
+            "duration",
+            "disabled",
+            "number of idle states",
+        ];
+        let lowered = name_part.to_ascii_lowercase();
+        if KNOWN_LABELS.contains(&lowered.as_str())
+            || lowered.starts_with("available idle states")
+            || lowered.starts_with("cpuidle")
+            || lowered.starts_with("analyzing cpu")
+        {
+            return None;
+        }
+        Some((None, name_part, disabled))
+    }
+
+    /// Retire le marqueur `(DISABLED)` et retourne `(nom, désactivé)`.
+    fn strip_disabled_marker(text: &str) -> (String, bool) {
+        let trimmed = text.trim();
+        for marker in ["(DISABLED)", "(disabled)"] {
+            if let Some(before) = trimmed.strip_suffix(marker) {
+                return (before.trim().to_string(), true);
+            }
+        }
+        (trimmed.to_string(), false)
     }
 
     /// Parse la sortie tabulaire de `cpupower monitor -m Idle_Stats`.
@@ -460,7 +584,11 @@ impl CpucmdBackend {
             }
             let cpu_col = if headers[0].eq_ignore_ascii_case("CPU") {
                 cols[0]
-            } else if headers.get(1).map(|h| h.eq_ignore_ascii_case("CPU")).unwrap_or(false) {
+            } else if headers
+                .get(1)
+                .map(|h| h.eq_ignore_ascii_case("CPU"))
+                .unwrap_or(false)
+            {
                 cols[1]
             } else {
                 continue;
@@ -508,13 +636,25 @@ impl CpuBackend for CpucmdBackend {
         max_khz: u64,
     ) -> Result<String, String> {
         if min_khz > max_khz {
-            return Err("La fréquence min doit être inférieure ou égale à la fréquence max.".to_string());
+            return Err(
+                "La fréquence min doit être inférieure ou égale à la fréquence max.".to_string(),
+            );
         }
         let d_arg = format!("{min_khz}kHz");
         let u_arg = format!("{max_khz}kHz");
         Self::run_pkexec(
             "cpupower",
-            &["-c", cpulist, "frequency-set", "-g", governor, "-d", &d_arg, "-u", &u_arg],
+            &[
+                "-c",
+                cpulist,
+                "frequency-set",
+                "-g",
+                governor,
+                "-d",
+                &d_arg,
+                "-u",
+                &u_arg,
+            ],
         )
     }
 
@@ -524,7 +664,12 @@ impl CpuBackend for CpucmdBackend {
         Ok(Self::parse_idle_info(&out))
     }
 
-    fn set_idle_state(&self, cpulist: &str, state_index: usize, enable: bool) -> Result<String, String> {
+    fn set_idle_state(
+        &self,
+        cpulist: &str,
+        state_index: usize,
+        enable: bool,
+    ) -> Result<String, String> {
         let flag = if enable { "-e" } else { "-d" };
         let idx_s = state_index.to_string();
         Self::run_pkexec("cpupower", &["-c", cpulist, "idle-set", flag, &idx_s])
@@ -537,37 +682,7 @@ impl CpuBackend for CpucmdBackend {
     }
 
     fn read_soc_temp_c(&self) -> Option<f32> {
-        let entries = fs::read_dir("/sys/class/thermal").ok()?;
-        let mut max_temp: Option<f32> = None;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            if !name_s.starts_with("thermal_zone") {
-                continue;
-            }
-            let ztype = fs::read_to_string(entry.path().join("type"))
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let is_cpu = ztype.contains("cpu")
-                || ztype.contains("cpuss")
-                || ztype.contains("soc")
-                || ztype.contains("kryo");
-            if !is_cpu && max_temp.is_some() {
-                continue;
-            }
-            if let Ok(raw) = fs::read_to_string(entry.path().join("temp")) {
-                if let Ok(milli) = raw.trim().parse::<f32>() {
-                    let c = if milli > 200.0 { milli / 1000.0 } else { milli };
-                    if (0.0..=130.0).contains(&c) {
-                        max_temp = Some(match max_temp {
-                            Some(prev) => prev.max(c),
-                            None => c,
-                        });
-                    }
-                }
-            }
-        }
-        max_temp
+        Self::soc_temp_from(Path::new("/sys/class/thermal"))
     }
 
     fn is_service_enabled(&self) -> Option<bool> {
@@ -575,8 +690,7 @@ impl CpuBackend for CpucmdBackend {
             .args(["is-enabled", "cpupower.service"])
             .output()
             .ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Some(s == "enabled")
+        Self::service_state_from(&String::from_utf8_lossy(&out.stdout))
     }
 
     fn write_systemd_config(&self, content: &str, enable: bool) -> Result<String, String> {
@@ -590,9 +704,9 @@ impl CpuBackend for CpucmdBackend {
         temporary
             .write_all(content.as_bytes())
             .map_err(|e| format!("Écriture de la configuration temporaire impossible : {e}"))?;
-        temporary
-            .flush()
-            .map_err(|e| format!("Synchronisation de la configuration temporaire impossible : {e}"))?;
+        temporary.flush().map_err(|e| {
+            format!("Synchronisation de la configuration temporaire impossible : {e}")
+        })?;
 
         let tmp_path = temporary
             .path()
@@ -613,7 +727,56 @@ impl CpuBackend for CpucmdBackend {
             &["disable", "cpupower.service"]
         };
         let systemctl_result = Self::run_pkexec("systemctl", systemctl_args)?;
-        Ok(format!("install cpupower-service.conf && {systemctl_result}"))
+        Ok(format!(
+            "install cpupower-service.conf && {systemctl_result}"
+        ))
+    }
+}
+
+impl CpucmdBackend {
+    /// Température CPU la plus haute, en ne considérant que les zones CPU.
+    fn soc_temp_from(root: &Path) -> Option<f32> {
+        let entries = fs::read_dir(root).ok()?;
+        let mut max_temp: Option<f32> = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if !name_s.starts_with("thermal_zone") {
+                continue;
+            }
+            let ztype = fs::read_to_string(entry.path().join("type"))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            // Seules les zones CPU sont retenues : une zone GPU/batterie/`xo-therm`
+            // n'est pas la température du SoC et ne doit jamais être affichée comme telle.
+            let is_cpu = ztype.contains("cpu")
+                || ztype.contains("cpuss")
+                || ztype.contains("kryo")
+                || ztype.contains("cluster");
+            if !is_cpu {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(entry.path().join("temp")) {
+                if let Ok(value) = raw.trim().parse::<f32>() {
+                    // Certains pilotes exposent des millidegrés, d'autres des degrés.
+                    let c = if value > 200.0 { value / 1000.0 } else { value };
+                    if (0.0..=130.0).contains(&c) {
+                        max_temp = Some(max_temp.map_or(c, |prev: f32| prev.max(c)));
+                    }
+                }
+            }
+        }
+        max_temp
+    }
+
+    /// `systemctl is-enabled` sort aussi `not-found`, `masked`, `static`, `alias`…
+    /// Seuls `enabled`/`disabled` répondent à la question posée.
+    fn service_state_from(stdout: &str) -> Option<bool> {
+        match stdout.trim().to_ascii_lowercase().as_str() {
+            "enabled" | "enabled-runtime" => Some(true),
+            "disabled" | "disabled-runtime" => Some(false),
+            _ => None,
+        }
     }
 }
 
@@ -628,16 +791,24 @@ impl CpuLoadReader {
     pub fn sample(&mut self) -> Option<f32> {
         let content = fs::read_to_string("/proc/stat").ok()?;
         let line = content.lines().next()?;
-        let parts: Vec<u64> = line
+        Self::sample_line(self, line)
+    }
+
+    /// Calcule la charge à partir de la première ligne de `/proc/stat`.
+    fn sample_line(&mut self, line: &str) -> Option<f32> {
+        let fields: Vec<u64> = line
             .split_whitespace()
             .skip(1)
             .filter_map(|s| s.parse::<u64>().ok())
             .collect();
-        if parts.len() < 4 {
+        if fields.len() < 4 {
             return None;
         }
-        let total: u64 = parts.iter().sum();
-        let idle: u64 = parts[3] + parts.get(4).copied().unwrap_or(0);
+        // `guest`/`guest_nice` sont déjà comptés dans `user`/`nice` : les inclure
+        // gonflerait le total et surestimerait la charge.
+        let counted = &fields[..fields.len().min(8)];
+        let total: u64 = counted.iter().sum();
+        let idle: u64 = counted[3] + counted.get(4).copied().unwrap_or(0);
 
         if self.prev_total == 0 {
             self.prev_total = total;
@@ -655,9 +826,15 @@ impl CpuLoadReader {
     }
 }
 
+/// État simulé : clusters, états idle par CPU et état du service cpupower.
+type MockState = (Vec<ClusterInfo>, BTreeMap<usize, Vec<IdleState>>, bool);
+
 /// Backend simulé (reproduit la topologie tri-cluster Snapdragon 865 / OnePlus 8).
+///
+/// L'état vit dans le backend : il doit être créé une seule fois et réutilisé,
+/// sinon les réglages simulés sont perdus à chaque lecture.
 pub struct MockBackend {
-    state: std::cell::RefCell<(Vec<ClusterInfo>, BTreeMap<usize, Vec<IdleState>>, bool)>,
+    state: std::cell::RefCell<MockState>,
 }
 
 impl MockBackend {
@@ -669,7 +846,7 @@ impl MockBackend {
                 cpus: vec![0, 1, 2, 3],
                 label: "Cluster 0 — Efficiency (CPU 0-3)".to_string(),
                 driver: "qcom-cpufreq-hw (mock)".to_string(),
-                cur_freq_khz: 1_075_200,
+                cur_freq_khz: Some(1_075_200),
                 min_freq_khz: 300_000,
                 max_freq_khz: 1_804_800,
                 hw_min_khz: 300_000,
@@ -692,7 +869,7 @@ impl MockBackend {
                 cpus: vec![4, 5, 6],
                 label: "Cluster 1 — Performance (CPU 4-6)".to_string(),
                 driver: "qcom-cpufreq-hw (mock)".to_string(),
-                cur_freq_khz: 1_478_400,
+                cur_freq_khz: Some(1_478_400),
                 min_freq_khz: 710_400,
                 max_freq_khz: 2_419_200,
                 hw_min_khz: 710_400,
@@ -715,7 +892,7 @@ impl MockBackend {
                 cpus: vec![7],
                 label: "Cluster 2 — Prime (CPU 7)".to_string(),
                 driver: "qcom-cpufreq-hw (mock)".to_string(),
-                cur_freq_khz: 1_075_200,
+                cur_freq_khz: Some(1_075_200),
                 min_freq_khz: 844_800,
                 max_freq_khz: 2_841_600,
                 hw_min_khz: 844_800,
@@ -788,7 +965,7 @@ impl CpuBackend for MockBackend {
                 c.governor = governor.to_string();
                 c.min_freq_khz = min_khz;
                 c.max_freq_khz = max_khz;
-                c.cur_freq_khz = c.cur_freq_khz.clamp(min_khz, max_khz);
+                c.cur_freq_khz = Some(c.cur_freq_khz.unwrap_or(min_khz).clamp(min_khz, max_khz));
             }
         }
         Ok(format!(
@@ -797,16 +974,15 @@ impl CpuBackend for MockBackend {
     }
 
     fn read_idle_states(&self, cpu: usize) -> Result<Vec<IdleState>, String> {
-        Ok(self
-            .state
-            .borrow()
-            .1
-            .get(&cpu)
-            .cloned()
-            .unwrap_or_default())
+        Ok(self.state.borrow().1.get(&cpu).cloned().unwrap_or_default())
     }
 
-    fn set_idle_state(&self, cpulist: &str, state_index: usize, enable: bool) -> Result<String, String> {
+    fn set_idle_state(
+        &self,
+        cpulist: &str,
+        state_index: usize,
+        enable: bool,
+    ) -> Result<String, String> {
         let mut st = self.state.borrow_mut();
         let clusters = st.0.clone();
         for c in clusters {
@@ -819,7 +995,9 @@ impl CpuBackend for MockBackend {
             }
         }
         let flag = if enable { "-e" } else { "-d" };
-        Ok(format!("[MOCK] pkexec cpupower -c {cpulist} idle-set {flag} {state_index}"))
+        Ok(format!(
+            "[MOCK] pkexec cpupower -c {cpulist} idle-set {flag} {state_index}"
+        ))
     }
 
     fn sample_idle_monitor(&self) -> Result<Vec<IdleMonitorSample>, String> {
@@ -852,5 +1030,278 @@ impl CpuBackend for MockBackend {
         Ok(format!(
             "[MOCK] /etc/default/cpupower-service.conf écrit, service enabled={enable}"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sortie réelle de `cpupower -c all frequency-info` sur OnePlus 8 (SM8250).
+    const SM8250_FREQ_INFO: &str = "\
+analyzing CPU 0:
+  driver: qcom-cpufreq-hw
+  CPUs which run at the same hardware frequency: 0 1 2 3
+  CPUs which need to have their frequency coordinated by software: 0 1 2 3
+  maximum transition latency:  Cannot determine or is not supported.
+  hardware limits: 300000 kHz - 1.80 GHz
+  available frequency steps:  300 MHz, 403 MHz, 518 MHz, 614 MHz, 787 MHz, 864 MHz, 1.02 GHz, 1.08 GHz, 1.20 GHz, 1.32 GHz, 1.44 GHz, 1.51 GHz, 1.61 GHz, 1.71 GHz, 1.80 GHz
+  available cpufreq governors: conservative ondemand userspace powersave performance schedutil
+  current policy: frequency should be within 300 MHz and 1.80 GHz.
+                  The governor \"schedutil\" may decide which speed to use
+                  within this range.
+  current CPU frequency: 1.02 GHz (asserted by call to hardware)
+  boost state support:
+    Supported: no
+    Active: no
+analyzing CPU 4:
+  driver: qcom-cpufreq-hw
+  CPUs which run at the same hardware frequency: 4 5 6
+  CPUs which need to have their frequency coordinated by software: 4 5 6
+  hardware limits: 710 MHz - 2.42 GHz
+  available frequency steps:  710 MHz, 864 MHz, 1.02 GHz, 1.20 GHz, 1.44 GHz, 1.67 GHz, 1.80 GHz, 2.02 GHz, 2.21 GHz, 2.42 GHz
+  available cpufreq governors: conservative ondemand userspace powersave performance schedutil
+  current policy: frequency should be within 710 MHz and 2.42 GHz.
+                  The governor \"schedutil\" may decide which speed to use
+                  within this range.
+  current CPU frequency: Unable to call hardware
+  current CPU frequency: 1.44 GHz (asserted by call to kernel)
+analyzing CPU 7:
+  driver: qcom-cpufreq-hw
+  CPUs which run at the same hardware frequency: 7
+  CPUs which need to have their frequency coordinated by software: 7
+  hardware limits: 844 MHz - 2.84 GHz
+  available frequency steps:  844 MHz, 1.06 GHz, 1.32 GHz, 1.55 GHz, 1.80 GHz, 2.11 GHz, 2.42 GHz, 2.65 GHz, 2.84 GHz
+  available cpufreq governors: conservative ondemand userspace powersave performance schedutil
+  current policy: frequency should be within 844 MHz and 2.84 GHz.
+                  The governor \"performance\" may decide which speed to use
+                  within this range.
+  current CPU frequency: 1.80 GHz (asserted by call to hardware)
+  boost state support:
+    Supported: no
+    Active: no
+";
+
+    /// Sortie réelle de `cpupower -c 0 idle-info` (noyau 6.8, cpupower 7.4).
+    const REAL_IDLE_INFO: &str = "\
+CPUidle driver: psci_idle
+CPUidle governor: menu
+analyzing CPU 0:
+
+Number of idle states: 2
+Available idle states: WFI cpu-sleep-0-0
+WFI:
+Flags/Description: ARM WFI
+Latency: 0
+Usage: 4210
+Duration: 0
+cpu-sleep-0-0 (DISABLED) :
+Flags/Description: psci_idle deep sleep
+Latency: 640
+Usage: 12
+Duration: 345000
+";
+
+    #[test]
+    fn idle_info_parses_real_cpupower_output() {
+        let states = CpucmdBackend::parse_idle_info(REAL_IDLE_INFO);
+        assert_eq!(states.len(), 2, "les 2 états réels doivent être lus");
+        assert_eq!(states[0].index, 0);
+        assert_eq!(states[0].name, "WFI");
+        assert_eq!(states[0].description, "ARM WFI");
+        assert_eq!(states[0].usage, 4210);
+        assert!(!states[0].disabled);
+        assert_eq!(states[1].index, 1);
+        assert_eq!(states[1].name, "cpu-sleep-0-0");
+        assert!(states[1].disabled, "marqueur (DISABLED) non détecté");
+        assert_eq!(states[1].latency_us, 640);
+        assert_eq!(states[1].time_us, 345000);
+    }
+
+    #[test]
+    fn idle_info_ignores_header_lines() {
+        let states = CpucmdBackend::parse_idle_info(REAL_IDLE_INFO);
+        let names: Vec<&str> = states.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["WFI", "cpu-sleep-0-0"]);
+    }
+
+    #[test]
+    fn idle_info_empty_when_cpuidle_absent() {
+        let output = "CPUidle driver: none\nCPUidle governor: menu\nanalyzing CPU 0:\n\nCPU 0: No idle states\n\n";
+        assert!(CpucmdBackend::parse_idle_info(output).is_empty());
+    }
+
+    #[test]
+    fn frequency_info_splits_tri_cluster() {
+        let clusters = CpucmdBackend::parse_frequency_info(SM8250_FREQ_INFO);
+        assert_eq!(clusters.len(), 3);
+        assert_eq!(clusters[0].cpulist, "0-3");
+        assert_eq!(clusters[1].cpulist, "4-6");
+        assert_eq!(clusters[2].cpulist, "7");
+        assert_eq!(clusters[0].hw_min_khz, 300_000);
+        assert_eq!(clusters[0].hw_max_khz, 1_800_000);
+        assert_eq!(clusters[2].hw_max_khz, 2_840_000);
+        assert_eq!(clusters[0].available_freqs_khz.len(), 15);
+        assert_eq!(clusters[0].governor, "schedutil");
+        assert_eq!(clusters[2].governor, "performance");
+        assert!(clusters[0]
+            .available_governors
+            .contains(&"powersave".to_string()));
+        assert_eq!(clusters[0].label, "Cluster 0 — Efficiency (CPU 0-3)");
+        assert_eq!(clusters[2].label, "Cluster 2 — Prime (CPU 7)");
+    }
+
+    #[test]
+    fn frequency_info_never_invents_a_current_frequency() {
+        let clusters = CpucmdBackend::parse_frequency_info(SM8250_FREQ_INFO);
+        // Cluster 4-6 : « Unable to call hardware » puis une lecture kernel valide.
+        assert_eq!(clusters[1].cur_freq_khz, Some(1_440_000));
+
+        let only_hardware_failure = SM8250_FREQ_INFO.replace(
+            "  current CPU frequency: 1.44 GHz (asserted by call to kernel)\n",
+            "",
+        );
+        let clusters = CpucmdBackend::parse_frequency_info(&only_hardware_failure);
+        assert_eq!(
+            clusters[1].cur_freq_khz, None,
+            "une lecture matérielle impossible ne doit pas devenir la fréquence min"
+        );
+        assert_eq!(clusters[1].format_cur_freq(), "N/D");
+    }
+
+    #[test]
+    fn frequency_info_skips_cpus_without_cpufreq() {
+        // Sortie réelle d'un hôte sans pilote cpufreq (conteneur de test).
+        let output = "\
+analyzing CPU 0:
+  no or unknown cpufreq driver is active on this CPU
+  CPUs which run at the same hardware frequency: Not Available
+  CPUs which need to have their frequency coordinated by software: Not Available
+  maximum transition latency:  Cannot determine or is not supported.
+Not Available
+  available cpufreq governors: Not Available
+  Unable to determine current policy
+  current CPU frequency: Unable to call hardware
+  current CPU frequency:  Unable to call to kernel
+  boost state support:
+    Supported: no
+    Active: no
+";
+        let clusters = CpucmdBackend::parse_frequency_info(output);
+        assert!(
+            clusters.is_empty(),
+            "aucun cluster ne doit être inventé : {clusters:?}"
+        );
+    }
+
+    #[test]
+    fn frequency_info_skips_offline_cpus() {
+        let output = "\
+analyzing CPU 0:
+  driver: qcom-cpufreq-hw
+  CPUs which run at the same hardware frequency: 0-3
+  hardware limits: 300000 kHz - 1.80 GHz
+  available cpufreq governors: schedutil
+  current policy: frequency should be within 300 MHz and 1.80 GHz.
+  current CPU frequency: 1.02 GHz (asserted by call to hardware)
+analyzing CPU 8:
+  *is offline
+";
+        let clusters = CpucmdBackend::parse_frequency_info(output);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].cpulist, "0-3");
+    }
+
+    #[test]
+    fn governors_are_filtered() {
+        assert!(CpucmdBackend::parse_governor_list("Not Available").is_empty());
+        assert_eq!(
+            CpucmdBackend::parse_governor_list(
+                "conservative ondemand userspace powersave performance schedutil"
+            ),
+            vec![
+                "conservative",
+                "ondemand",
+                "userspace",
+                "powersave",
+                "performance",
+                "schedutil"
+            ]
+        );
+    }
+
+    #[test]
+    fn soc_temperature_ignores_non_cpu_zones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for (idx, (ztype, temp)) in [
+            ("gpu-0-usr", "62000"),
+            ("battery", "41000"),
+            ("cpu-0-0-usr", "45500"),
+            ("cpu-1-0-usr", "47200"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let zone = root.join(format!("thermal_zone{idx}"));
+            fs::create_dir(&zone).expect("zone");
+            fs::write(zone.join("type"), ztype).expect("type");
+            fs::write(zone.join("temp"), temp).expect("temp");
+        }
+        assert_eq!(CpucmdBackend::soc_temp_from(root), Some(47.2));
+    }
+
+    #[test]
+    fn soc_temperature_none_when_only_non_cpu_zones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zone = dir.path().join("thermal_zone0");
+        fs::create_dir(&zone).expect("zone");
+        fs::write(zone.join("type"), "gpu-0-usr").expect("type");
+        fs::write(zone.join("temp"), "62000").expect("temp");
+        assert_eq!(CpucmdBackend::soc_temp_from(dir.path()), None);
+    }
+
+    #[test]
+    fn service_state_mapping() {
+        assert_eq!(CpucmdBackend::service_state_from("enabled\n"), Some(true));
+        assert_eq!(CpucmdBackend::service_state_from("disabled\n"), Some(false));
+        assert_eq!(CpucmdBackend::service_state_from("not-found\n"), None);
+        assert_eq!(CpucmdBackend::service_state_from("masked\n"), None);
+        assert_eq!(CpucmdBackend::service_state_from("static\n"), None);
+    }
+
+    #[test]
+    fn cpu_load_excludes_guest_counters() {
+        let mut reader = CpuLoadReader::default();
+        // user nice system idle iowait irq softirq steal guest guest_nice
+        assert_eq!(
+            reader.sample_line("cpu  100 0 100 800 0 0 0 0 5000 5000"),
+            None
+        );
+        // +300 jiffies dont 100 d'inactivité -> 66,7 % (les compteurs guest,
+        // qui passent de 5000 à 9000, doivent être ignorés : sinon ~2 %).
+        let load = reader
+            .sample_line("cpu  200 0 200 900 0 0 0 0 9000 9000")
+            .expect("charge calculable");
+        assert!((load - 66.666).abs() < 0.01, "charge calculée : {load}");
+    }
+
+    #[test]
+    fn mock_backend_keeps_its_state() {
+        let backend = MockBackend::new();
+        let before = backend.read_clusters().expect("clusters");
+        assert_eq!(before[0].governor, "schedutil");
+        backend
+            .apply_cluster_policy("0-3", "powersave", 300_000, 1_080_000)
+            .expect("apply");
+        let after = backend.read_clusters().expect("clusters");
+        assert_eq!(after[0].governor, "powersave");
+        assert_eq!(after[0].max_freq_khz, 1_080_000);
+
+        let states = backend.read_idle_states(0).expect("idle");
+        assert!(!states[1].disabled);
+        backend.set_idle_state("0-3", 1, false).expect("disable");
+        let states = backend.read_idle_states(0).expect("idle");
+        assert!(states[1].disabled, "l'état simulé doit rester désactivé");
     }
 }

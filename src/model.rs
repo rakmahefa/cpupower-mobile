@@ -23,8 +23,8 @@ pub struct ClusterInfo {
     pub label: String,
     /// Nom du pilote cpufreq (ex: "qcom-cpufreq-hw").
     pub driver: String,
-    /// Fréquence actuelle en kHz.
-    pub cur_freq_khz: u64,
+    /// Fréquence actuelle en kHz, `None` si le matériel ne peut pas la rapporter.
+    pub cur_freq_khz: Option<u64>,
     /// Fréquence minimale configurée (policy) en kHz.
     pub min_freq_khz: u64,
     /// Fréquence maximale configurée (policy) en kHz.
@@ -53,11 +53,22 @@ impl ClusterInfo {
 
     /// Position relative (0.0..=1.0) de la fréquence actuelle dans la plage matérielle.
     pub fn cur_ratio(&self) -> f32 {
+        let Some(cur) = self.cur_freq_khz else {
+            return 0.0;
+        };
         if self.hw_max_khz <= self.hw_min_khz {
             return 0.0;
         }
-        let clamped = self.cur_freq_khz.clamp(self.hw_min_khz, self.hw_max_khz);
+        let clamped = cur.clamp(self.hw_min_khz, self.hw_max_khz);
         (clamped - self.hw_min_khz) as f32 / (self.hw_max_khz - self.hw_min_khz) as f32
+    }
+
+    /// Fréquence actuelle formatée, ou « N/D » quand le matériel ne la rapporte pas.
+    pub fn format_cur_freq(&self) -> String {
+        match self.cur_freq_khz {
+            Some(khz) => Self::format_freq(khz),
+            None => "N/D".to_string(),
+        }
     }
 
     /// Aligne une fréquence en kHz sur le palier matériel disponible le plus proche.
@@ -136,7 +147,11 @@ pub struct Profile {
 }
 
 /// Préférences globales persistées localement.
+///
+/// `serde(default)` : un fichier écrit par une version antérieure (clé manquante)
+/// reste lisible au lieu de réinitialiser profils et réglages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     /// Intervalle de rafraîchissement en secondes (0 = manuel uniquement).
     pub refresh_secs: f32,
@@ -174,4 +189,49 @@ pub struct SystemStats {
     pub soc_temp_c: Option<f32>,
     pub cpu_usage_pct: Option<f32>,
     pub cpupower_service_enabled: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cluster(cur: Option<u64>) -> ClusterInfo {
+        ClusterInfo {
+            id: 0,
+            cpulist: "0-3".to_string(),
+            cpus: vec![0, 1, 2, 3],
+            label: "Cluster 0".to_string(),
+            driver: "qcom-cpufreq-hw".to_string(),
+            cur_freq_khz: cur,
+            min_freq_khz: 300_000,
+            max_freq_khz: 1_800_000,
+            hw_min_khz: 300_000,
+            hw_max_khz: 1_800_000,
+            available_freqs_khz: vec![300_000, 1_020_000, 1_800_000],
+            governor: "schedutil".to_string(),
+            available_governors: vec!["schedutil".to_string()],
+        }
+    }
+
+    #[test]
+    fn missing_current_frequency_is_displayed_as_unknown() {
+        let c = cluster(None);
+        assert_eq!(c.format_cur_freq(), "N/D");
+        assert_eq!(c.cur_ratio(), 0.0);
+    }
+
+    #[test]
+    fn current_ratio_is_clamped() {
+        assert!((cluster(Some(1_050_000)).cur_ratio() - 0.5).abs() < 0.01);
+        assert_eq!(cluster(Some(10_000)).cur_ratio(), 0.0);
+        assert_eq!(cluster(Some(99_000_000)).cur_ratio(), 1.0);
+    }
+
+    #[test]
+    fn snap_freq_picks_the_closest_step() {
+        let c = cluster(Some(300_000));
+        assert_eq!(c.snap_freq(290_000), 300_000);
+        assert_eq!(c.snap_freq(1_000_000), 1_020_000);
+        assert_eq!(c.snap_freq(1_700_000), 1_800_000);
+    }
 }

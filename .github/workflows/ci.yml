@@ -31,9 +31,8 @@ jobs:
                 cargo rust rustfmt pkgconf cpupower polkit wayland libxkbcommon mesa libglvnd \
                 libx11 libxcursor libxi libxrandr libxinerama libxfixes
               if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
-              if ! cargo fmt --all -- --check; then
-                echo "::warning::Rustfmt found formatting differences in the initial source; continuing with tests and package build."
-              fi
+              cargo fmt --all -- --check
+              cargo clippy --locked --all-targets -- -D warnings
               cargo test --locked
               useradd --create-home --shell /bin/bash builder
               # Let the unprivileged makepkg user write only build outputs and package files.
